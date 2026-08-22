@@ -91,6 +91,8 @@ import {
   convertFiltersToRecord,
 } from '../../util/templating';
 import { BackstageLoggerTransport, WinstonLogger } from './logger';
+import { TaskRedacter } from './TaskRedacter';
+import { TaskRunContext } from './TaskRunContext';
 
 type NunjucksWorkflowRunnerOptions = {
   workingDirectory: string;
@@ -146,12 +148,12 @@ const createStepLogger = ({
   task,
   step,
   rootLogger,
-  redactions,
+  redacter,
 }: {
   task: TaskContext;
   step: TaskStep;
   rootLogger: LoggerService;
-  redactions?: Iterable<string>;
+  redacter: TaskRedacter;
 }) => {
   const taskLogger = WinstonLogger.create({
     level: process.env.LOG_LEVEL || 'info',
@@ -160,9 +162,8 @@ const createStepLogger = ({
       winston.format.simple(),
     ),
     transports: [new BackstageLoggerTransport(rootLogger, task, step.id)],
+    redacter,
   });
-
-  taskLogger.addRedactions(redactions ?? []);
 
   return { taskLogger };
 };
@@ -176,6 +177,7 @@ const createStepLogger = ({
 function collectSecretRedactions(
   withSecrets: unknown,
   withoutSecrets: unknown,
+  source: unknown,
 ): string[] {
   if (typeof withSecrets === 'string') {
     return withSecrets !== withoutSecrets ? [withSecrets] : [];
@@ -183,33 +185,36 @@ function collectSecretRedactions(
   if (Array.isArray(withSecrets)) {
     const other = Array.isArray(withoutSecrets) ? withoutSecrets : [];
     return withSecrets.flatMap((val, i) =>
-      collectSecretRedactions(val, other[i]),
+      collectSecretRedactions(
+        val,
+        other[i],
+        Array.isArray(source) ? source[i] : undefined,
+      ),
     );
   }
   if (withSecrets && typeof withSecrets === 'object') {
-    const otherEntries =
+    const other =
       withoutSecrets && typeof withoutSecrets === 'object'
-        ? Object.entries(withoutSecrets as Record<string, unknown>)
-        : [];
+        ? (withoutSecrets as Record<string, unknown>)
+        : {};
+    const sourceObject =
+      source && typeof source === 'object' && !Array.isArray(source)
+        ? (source as Record<string, unknown>)
+        : {};
     return Object.entries(withSecrets as Record<string, unknown>).flatMap(
-      ([key, value], index) => {
-        const otherEntry = otherEntries[index];
-        if (!otherEntry) {
-          return [key, ...extractStringValues(value)];
-        }
-        const [otherKey, otherValue] = otherEntry;
-        return [
-          ...(key !== otherKey ? [key] : []),
-          ...collectSecretRedactions(value, otherValue),
-        ];
-      },
+      ([key, val]) => [
+        ...(Object.hasOwn(other, key) || Object.hasOwn(sourceObject, key)
+          ? []
+          : [key]),
+        ...collectSecretRedactions(val, other[key], sourceObject[key]),
+      ],
     );
   }
   return [];
 }
 
 /**
- * Extracts all string values from a nested object structure.
+ * Extracts all string keys and values from a nested object structure.
  * Used as a fallback when the comparison render fails.
  */
 function extractStringValues(obj: unknown): string[] {
@@ -283,10 +288,6 @@ function isActionInputAuthorized(
 export class NunjucksWorkflowRunner implements WorkflowRunner {
   private readonly defaultTemplateCapabilities: TemplateCapabilities;
   private readonly options: NunjucksWorkflowRunnerOptions;
-  private environment: {
-    parameters: JsonObject;
-    secrets?: Record<string, string>;
-  } = { parameters: {}, secrets: {} };
 
   private readonly tracker: ReturnType<typeof scaffoldingTracker>;
   private readonly recoveryEnabled: boolean;
@@ -339,7 +340,42 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
     });
   }
 
+  private renderAndRegister<T>(options: {
+    input: T;
+    context: PreparedTemplateContext;
+    contextWithoutSecrets: PreparedTemplateContext;
+    templateRenderer: TemplateRenderer;
+    runContext: TaskRunContext;
+  }): { value: T; valueWithoutSecrets: T | undefined } {
+    const value = this.render(
+      options.input,
+      options.context,
+      options.templateRenderer,
+    );
+    try {
+      const valueWithoutSecrets = this.render(
+        options.input,
+        options.contextWithoutSecrets,
+        options.templateRenderer,
+      );
+      for (const redaction of collectSecretRedactions(
+        value,
+        valueWithoutSecrets,
+        options.input,
+      )) {
+        options.runContext.registerSensitiveValue(redaction);
+      }
+      return { value, valueWithoutSecrets };
+    } catch {
+      for (const redaction of extractStringValues(value)) {
+        options.runContext.registerSensitiveValue(redaction);
+      }
+      return { value, valueWithoutSecrets: undefined };
+    }
+  }
+
   async executeStep(
+    runContext: TaskRunContext,
     task: TaskContext,
     step: TaskStep,
     context: TemplateContext,
@@ -354,11 +390,8 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
     const { taskLogger } = createStepLogger({
       task,
       step,
-      rootLogger: this.options.logger,
-      redactions: [
-        ...Object.values(task.secrets ?? {}),
-        ...Object.values(this.environment?.secrets ?? {}),
-      ],
+      rootLogger: runContext.logger,
+      redacter: runContext.redacter,
     });
 
     if (task.cancelSignal.aborted) {
@@ -372,7 +405,17 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
         step.if === false ||
         (typeof step.if === 'string' &&
           step.each === undefined &&
-          !isTruthy(this.render(step.if, preparedContext, templateRenderer)))
+          !isTruthy(
+            this.renderAndRegister({
+              input: step.if,
+              context: preparedContext,
+              contextWithoutSecrets: preparedContext
+                .withValue(['secrets'], {})
+                .withValue(['environment', 'secrets'], {}),
+              templateRenderer,
+              runContext,
+            }).value,
+          ))
       ) {
         await stepTrack.skipFalsy();
         return preparedContext;
@@ -388,14 +431,14 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
         );
 
         const redactedEnvironmentSecrets = Object.fromEntries(
-          Object.entries(this.environment?.secrets ?? {}).map(secret => [
+          Object.entries(runContext.environment.secrets ?? {}).map(secret => [
             secret[0],
             '***',
           ]),
         );
         const dryRunContext = preparedContext
           .withValue(['environment'], {
-            parameters: this.environment?.parameters || {},
+            parameters: runContext.environment.parameters || {},
             secrets: redactedEnvironmentSecrets,
           } as NunjitsuTemplateValue)
           .withValue(['secrets'], redactedSecrets);
@@ -434,8 +477,8 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
       const preIterationContext = {
         ...context,
         environment: {
-          parameters: this.environment?.parameters ?? {},
-          secrets: task.isDryRun ? {} : this.environment?.secrets ?? {},
+          parameters: runContext.environment.parameters ?? {},
+          secrets: task.isDryRun ? {} : runContext.environment.secrets ?? {},
         },
         secrets: task.secrets ?? {},
       };
@@ -448,17 +491,26 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
           ['secrets'],
           preIterationContext.secrets as NunjitsuTemplateValue,
         );
-      const hasSecrets =
-        Object.keys(task.secrets ?? {}).length > 0 ||
-        Object.keys(this.environment?.secrets ?? {}).length > 0;
-      const preparedPreIterationContextNoSecrets = preparedPreIterationContext
-        .withValue(['secrets'], {})
-        .withValue(['environment', 'secrets'], {});
+      const preparedPreIterationContextNoSecrets = preparedContext
+        .withValue(['environment'], {
+          parameters: runContext.environment.parameters ?? {},
+          secrets: {},
+        } as NunjitsuTemplateValue)
+        .withValue(['secrets'], {});
 
       const hasEach = step.each !== undefined;
-      const resolvedEach = hasEach
-        ? this.render(step.each, preparedPreIterationContext, templateRenderer)
+      const resolvedEachResult = hasEach
+        ? this.renderAndRegister({
+            input: step.each,
+            context: preparedPreIterationContext,
+            contextWithoutSecrets: preparedPreIterationContextNoSecrets,
+            templateRenderer,
+            runContext,
+          })
         : undefined;
+      const resolvedEach = resolvedEachResult?.value;
+      const resolvedEachWithoutSecrets =
+        resolvedEachResult?.valueWithoutSecrets;
 
       if (hasEach && resolvedEach === undefined) {
         throw new InputError(
@@ -475,50 +527,22 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
         );
       }
 
-      // Discover secret-derived iteration values before logging or executing
-      // any iteration. The iteration value is already resolved by the time it
-      // is added to each iteration's context, so input-only comparison cannot
-      // identify it as secret-derived.
-      let eachWithoutSecretsEntries: [string, unknown][] | undefined;
-      if (step.each && resolvedEach && hasSecrets) {
-        try {
-          const eachWithoutSecrets = this.render(
-            step.each,
-            preparedPreIterationContextNoSecrets,
-            templateRenderer,
-          );
-          eachWithoutSecretsEntries =
-            Array.isArray(resolvedEach) && Array.isArray(eachWithoutSecrets)
-              ? Object.keys(resolvedEach).map(
-                  key =>
-                    [key, eachWithoutSecrets[Number(key)]] as [string, unknown],
-                )
-              : Object.entries(eachWithoutSecrets);
-          taskLogger.addRedactions(
-            collectSecretRedactions(
-              Object.entries(resolvedEach),
-              eachWithoutSecretsEntries,
-            ),
-          );
-        } catch {
-          taskLogger.addRedactions(extractStringValues(resolvedEach));
-        }
-      }
-
+      const eachWithoutSecrets =
+        resolvedEachWithoutSecrets !== null &&
+        typeof resolvedEachWithoutSecrets === 'object'
+          ? Object.entries(resolvedEachWithoutSecrets)
+          : [];
       const iterations = (
         resolvedEach
-          ? Object.entries(resolvedEach).map(([key, value], index) => {
-              const eachWithoutSecrets = eachWithoutSecretsEntries?.[index];
-              return {
-                each: { key, value },
-                eachWithoutSecrets: eachWithoutSecrets
-                  ? {
-                      key: eachWithoutSecrets[0],
-                      value: eachWithoutSecrets[1],
-                    }
-                  : {},
-              };
-            })
+          ? Object.entries(resolvedEach).map(([key, value], index) => ({
+              each: { key, value },
+              eachWithoutSecrets: eachWithoutSecrets[index]
+                ? {
+                    key: eachWithoutSecrets[index][0],
+                    value: eachWithoutSecrets[index][1],
+                  }
+                : undefined,
+            }))
           : [{}]
       ).map(i => {
         const preparedFullContext =
@@ -528,8 +552,8 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
                 i.each as NunjitsuTemplateValue,
               )
             : preparedPreIterationContext;
-        const preparedContextNoSecrets =
-          'each' in i
+        const preparedFullContextNoSecrets =
+          'eachWithoutSecrets' in i && i.eachWithoutSecrets
             ? preparedPreIterationContextNoSecrets.withValue(
                 ['each'],
                 i.eachWithoutSecrets as NunjitsuTemplateValue,
@@ -539,51 +563,37 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
         const shouldRun =
           !('each' in i) ||
           !step.if ||
-          isTruthy(this.render(step.if, preparedFullContext, templateRenderer));
+          isTruthy(
+            this.renderAndRegister({
+              input: step.if,
+              context: preparedFullContext,
+              contextWithoutSecrets: preparedFullContextNoSecrets,
+              templateRenderer,
+              runContext,
+            }).value,
+          );
 
         return {
           ...i,
           preparedContext: preparedFullContext,
-          preparedContextNoSecrets,
+          preparedContextNoSecrets: preparedFullContextNoSecrets,
           shouldRun,
           // Secrets are only passed when templating the input to actions for security reasons
           input: step.input
-            ? this.render(step.input, preparedFullContext, templateRenderer)
+            ? this.renderAndRegister({
+                input: step.input,
+                context: preparedFullContext,
+                contextWithoutSecrets: preparedFullContextNoSecrets,
+                templateRenderer,
+                runContext,
+              }).value
             : {},
         };
       });
       for (const iteration of iterations) {
-        if (hasSecrets && iteration.each) {
-          taskLogger.addRedactions(
-            collectSecretRedactions(
-              iteration.each,
-              iteration.eachWithoutSecrets,
-            ),
-          );
-        }
         if (!iteration.shouldRun) {
           // No need to check schema or authorization for iterations that will not run
           continue;
-        }
-
-        // Redact any rendered values that were influenced by secrets.
-        // Re-render the input without secrets and diff against the real render
-        // to find values that changed due to secret interpolation.
-        if (step.input) {
-          if (hasSecrets) {
-            try {
-              const inputWithoutSecrets = this.render(
-                step.input,
-                iteration.preparedContextNoSecrets,
-                templateRenderer,
-              );
-              taskLogger.addRedactions(
-                collectSecretRedactions(iteration.input, inputWithoutSecrets),
-              );
-            } catch {
-              taskLogger.addRedactions(extractStringValues(iteration.input));
-            }
-          }
         }
 
         const actionId = `${action.id}${
@@ -706,6 +716,9 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
               stepOutput[name] = value;
             }
           },
+          registerSensitiveValue(value: JsonValue) {
+            runContext.registerSensitiveValue(value);
+          },
           templateInfo: task.spec.templateInfo,
           user: task.spec.user,
           isDryRun: task.isDryRun,
@@ -762,7 +775,9 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
     }
   }
 
-  async execute(task: TaskContext): Promise<WorkflowResponse> {
+  async execute(runContext: TaskRunContext): Promise<WorkflowResponse> {
+    runContext.assertInitialized();
+    const task = runContext.task;
     if (!isValidTaskSpec(task.spec)) {
       throw new InputError(
         'Wrong template version executed with the workflow engine',
@@ -773,8 +788,6 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
     const workspacePath = path.join(this.options.workingDirectory, taskId);
 
     const { templateCapabilities } = this.options;
-
-    this.environment = await this.getEnvironmentConfig();
 
     // Track whether any step has failed, used by status check functions
     const taskState = { failed: false };
@@ -809,7 +822,7 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
       const context: TemplateContext = {
         parameters: task.spec.parameters,
         environment: {
-          parameters: this.environment?.parameters || {},
+          parameters: runContext.environment.parameters || {},
           secrets: {},
         },
         steps: {},
@@ -898,6 +911,7 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
 
         try {
           preparedContext = await this.executeStep(
+            runContext,
             task,
             step,
             context,
@@ -915,7 +929,7 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
             firstError = error;
           } else {
             // Log subsequent errors to preserve debugging information
-            this.options.logger.error(
+            runContext.logger.error(
               `Additional error in step ${step.id} (${step.name}): ${error.message}`,
               error,
             );
@@ -935,18 +949,22 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
             .slice(1)
             .map(({ step }) => `${step.id} (${step.name})`)
             .join(', ');
-          this.options.logger.warn(
+          runContext.logger.warn(
             `Task failed with ${allErrors.length} errors. First error from step ${allErrors[0].step.id}. Additional failures in: ${additionalErrorSummary}`,
           );
         }
         throw firstError;
       }
 
-      const output = this.render(
-        task.spec.output,
-        preparedContext,
+      const output = this.renderAndRegister({
+        input: task.spec.output,
+        context: preparedContext,
+        contextWithoutSecrets: preparedContext
+          .withValue(['secrets'], {})
+          .withValue(['environment', 'secrets'], {}),
         templateRenderer,
-      );
+        runContext,
+      }).value;
 
       // Filter output links and text items based on their `if` condition
       if (Array.isArray(output?.links)) {

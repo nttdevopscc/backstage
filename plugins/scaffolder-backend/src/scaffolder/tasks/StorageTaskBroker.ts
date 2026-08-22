@@ -42,6 +42,7 @@ import {
   JsonObject,
   Observable,
   createDeferred,
+  JsonValue,
 } from '@backstage/types';
 import ObservableImpl from 'zen-observable';
 import {
@@ -58,6 +59,47 @@ import {
   TaskState,
 } from './types';
 import { PermissionCriteria } from '@backstage/plugin-permission-common';
+import { TaskRedacter } from './TaskRedacter';
+
+function projectTask(
+  task: SerializedTask,
+  redacter = new TaskRedacter(),
+): SerializedTask {
+  const { secrets: _secrets, state: _state, ...projected } = task;
+  if (task.secrets) {
+    redacter.addJson(task.secrets as JsonValue);
+  }
+  return {
+    ...projected,
+    spec: redacter.redactJson(
+      projected.spec as unknown as JsonValue,
+    ) as unknown as TaskSpec,
+  };
+}
+
+function projectEvents(
+  events: SerializedTaskEvent[],
+  redacter: TaskRedacter,
+): SerializedTaskEvent[] {
+  return events.map(event => ({
+    ...event,
+    body: redacter.redactJson(
+      event.body,
+    ) as unknown as SerializedTaskEvent['body'],
+  }));
+}
+
+function omitUnavailableEventBodies(
+  events: SerializedTaskEvent[],
+): SerializedTaskEvent[] {
+  return events.map(event => ({
+    ...event,
+    body: {
+      message: 'Task event redacted because secret history is unavailable',
+    },
+  }));
+}
+
 /**
  * TaskManager
  */
@@ -85,6 +127,7 @@ export class TaskManager implements TaskContext {
       abortSignal,
       logger,
       workspaceService,
+      Boolean(workspaceProvider),
       auth,
     );
     agent.startTimeout();
@@ -94,9 +137,12 @@ export class TaskManager implements TaskContext {
   private readonly task: CurrentClaimedTask;
   private readonly storage: TaskStore;
   private readonly signal: AbortSignal;
-  private readonly logger: LoggerService;
+  private logger: LoggerService;
   private readonly workspaceService: WorkspaceService;
   private readonly auth?: AuthService;
+  readonly serializeWorkspace?: (options: { path: string }) => Promise<void>;
+  readonly getTaskRedactions?: () => Promise<string[]>;
+  readonly appendTaskRedactions?: (values: Iterable<string>) => Promise<void>;
 
   // Runs heartbeat internally
   private constructor(
@@ -105,6 +151,7 @@ export class TaskManager implements TaskContext {
     signal: AbortSignal,
     logger: LoggerService,
     workspaceService: WorkspaceService,
+    workspaceSerializationEnabled: boolean,
     auth?: AuthService,
   ) {
     this.task = task;
@@ -113,6 +160,24 @@ export class TaskManager implements TaskContext {
     this.logger = logger;
     this.workspaceService = workspaceService;
     this.auth = auth;
+    if (workspaceSerializationEnabled) {
+      this.serializeWorkspace = options =>
+        this.workspaceService.serializeWorkspace(options);
+    }
+    if (storage.getTaskRedactions && storage.appendTaskRedactions) {
+      this.getTaskRedactions = () =>
+        storage.getTaskRedactions!({ taskId: task.taskId });
+      this.appendTaskRedactions = values =>
+        storage.appendTaskRedactions!({ taskId: task.taskId, values });
+    } else if (task.state) {
+      this.getTaskRedactions = async () => {
+        throw new Error('Task store does not support redaction persistence');
+      };
+    }
+  }
+
+  setTaskLogger(logger: LoggerService): void {
+    this.logger = logger;
   }
 
   get taskId() {
@@ -192,10 +257,6 @@ export class TaskManager implements TaskContext {
       taskId: this.task.taskId,
       state: this.task.state,
     });
-  }
-
-  async serializeWorkspace?(options: { path: string }): Promise<void> {
-    await this.workspaceService.serializeWorkspace(options);
   }
 
   async cleanWorkspace?(): Promise<void> {
@@ -342,10 +403,35 @@ export class StorageTaskBroker implements TaskBroker {
         'TaskStore does not implement the list method. Please implement the list method to be able to list tasks',
       );
     }
-    return await this.storage.list(options ?? {});
+    const result = await this.storage.list(options ?? {});
+    return {
+      ...result,
+      tasks: await Promise.all(
+        result.tasks.map(async task =>
+          projectTask(task, await this.createTaskRedacter(task)),
+        ),
+      ),
+    };
   }
 
   private deferredDispatch = createDeferred();
+
+  private async createTaskRedacter(
+    task: SerializedTask,
+  ): Promise<TaskRedacter> {
+    const redacter = new TaskRedacter();
+    if (task.secrets) {
+      redacter.addJson(task.secrets as JsonValue);
+    }
+    if (this.storage.getTaskRedactions) {
+      try {
+        redacter.add(await this.storage.getTaskRedactions({ taskId: task.id }));
+      } catch {
+        redacter.addJson(task.spec.parameters as unknown as JsonValue);
+      }
+    }
+    return redacter;
+  }
 
   private async registerCancellable(
     taskId: string,
@@ -449,7 +535,8 @@ export class StorageTaskBroker implements TaskBroker {
    * {@inheritdoc TaskBroker.get}
    */
   async get(taskId: string): Promise<SerializedTask> {
-    return this.storage.getTask(taskId);
+    const task = await this.storage.getTask(taskId);
+    return projectTask(task, await this.createTaskRedacter(task));
   }
 
   /**
@@ -464,9 +551,21 @@ export class StorageTaskBroker implements TaskBroker {
 
       let after = options.after;
       let cancelled = false;
+      let omitEventBodies = false;
+      const redacter = new TaskRedacter();
 
       (async () => {
         const task = await this.storage.getTask(taskId);
+        if (this.storage.getTaskRedactions) {
+          try {
+            redacter.add(await this.storage.getTaskRedactions({ taskId }));
+          } catch {
+            omitEventBodies = true;
+          }
+        }
+        if (task.secrets) {
+          redacter.addJson(task.secrets as JsonValue);
+        }
         const isTaskRecoverable =
           task.spec.EXPERIMENTAL_recovery?.EXPERIMENTAL_strategy ===
           'startOver';
@@ -480,12 +579,16 @@ export class StorageTaskBroker implements TaskBroker {
           const { events } = result;
           if (events.length) {
             after = events[events.length - 1].id;
-            observer.next(result);
+            observer.next({
+              events: omitEventBodies
+                ? omitUnavailableEventBodies(events)
+                : projectEvents(events, redacter),
+            });
           }
 
           await new Promise(resolve => setTimeout(resolve, 1000));
         }
-      })();
+      })().catch(error => observer.error(redacter.redactError(error)));
 
       return () => {
         cancelled = true;

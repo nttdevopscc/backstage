@@ -49,6 +49,7 @@ import {
 import { register } from 'prom-client';
 import { collectTemplateCapabilities } from '../../util/templating';
 import { TaskWorker } from './TaskWorker';
+import { TaskRunContext } from './TaskRunContext';
 
 describe('NunjucksWorkflowRunner', () => {
   let actionRegistry: TemplateActionRegistry;
@@ -60,6 +61,35 @@ describe('NunjucksWorkflowRunner', () => {
 
   const logger = mockServices.logger.mock();
   const mockDir = createMockDirectory();
+
+  const withRedactionPersistence = (task: TaskContext) =>
+    Object.assign(task, {
+      getTaskRedactions: async () => [],
+      appendTaskRedactions: async () => {},
+    });
+
+  const executeTask = async (
+    workflowRunner: NunjucksWorkflowRunner,
+    task: TaskContext,
+  ) => {
+    const context = await TaskRunContext.create({
+      task: withRedactionPersistence(task),
+      logger,
+      systemSecrets: {
+        subscribe: () => ({
+          secrets: new Set(),
+          unsubscribe() {},
+        }),
+      },
+      environment: await workflowRunner.getEnvironmentConfig(),
+      loadEnvironment: () => workflowRunner.getEnvironmentConfig(),
+    });
+    try {
+      return await workflowRunner.execute(context);
+    } finally {
+      await context.dispose();
+    }
+  };
 
   const mockedPermissionApi: jest.Mocked<PermissionEvaluator> = {
     authorizeConditional: jest.fn(),
@@ -306,7 +336,7 @@ describe('NunjucksWorkflowRunner', () => {
       steps: [{ id: 'test', name: 'name', action: 'does-not-exist' }],
     });
 
-    await expect(runner.execute(task)).rejects.toThrow(
+    await expect(executeTask(runner, task)).rejects.toThrow(
       /Template action with ID 'does-not-exist' is not registered/,
     );
   });
@@ -317,7 +347,7 @@ describe('NunjucksWorkflowRunner', () => {
         steps: [{ id: 'test', name: 'name', action: 'jest-validated-action' }],
       });
 
-      await expect(runner.execute(task)).rejects.toThrow(
+      await expect(executeTask(runner, task)).rejects.toThrow(
         /Invalid input passed to action jest-validated-action, instance requires property "foo"/,
       );
     });
@@ -329,7 +359,7 @@ describe('NunjucksWorkflowRunner', () => {
         ],
       });
 
-      await expect(runner.execute(task)).rejects.toThrow(
+      await expect(executeTask(runner, task)).rejects.toThrow(
         /Invalid input passed to action jest-zod-validated-action, instance requires property \"foo\"/,
       );
     });
@@ -346,7 +376,7 @@ describe('NunjucksWorkflowRunner', () => {
         ],
       });
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler).toHaveBeenCalledTimes(1);
     });
@@ -363,7 +393,7 @@ describe('NunjucksWorkflowRunner', () => {
         ],
       });
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler).toHaveBeenCalledTimes(1);
     });
@@ -400,7 +430,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler.mock.calls[0][0].templateInfo).toEqual({
         entityRef,
@@ -429,7 +459,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler.mock.calls[0][0].secrets).toEqual(
         expect.objectContaining({ backstageToken: token }),
@@ -448,7 +478,7 @@ describe('NunjucksWorkflowRunner', () => {
         ],
       });
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler.mock.calls[0][0].step.id).toEqual('test');
       expect(fakeActionHandler.mock.calls[0][0].step.name).toEqual('name');
@@ -472,7 +502,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      const { output } = await runner.execute(task);
+      const { output } = await executeTask(runner, task);
 
       expect(output.result).toBe('backstage');
     });
@@ -493,7 +523,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      const { output } = await runner.execute(task);
+      const { output } = await executeTask(runner, task);
 
       expect(output.result).toBeUndefined();
     });
@@ -514,7 +544,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      const { output } = await runner.execute(task);
+      const { output } = await executeTask(runner, task);
 
       expect(output.result).toBeUndefined();
     });
@@ -534,7 +564,7 @@ describe('NunjucksWorkflowRunner', () => {
           },
         });
 
-        const { output } = await runner.execute(task);
+        const { output } = await executeTask(runner, task);
         expect(output.result).toBe('backstage');
       });
       it('skips when false', async () => {
@@ -552,7 +582,7 @@ describe('NunjucksWorkflowRunner', () => {
           },
         });
 
-        const { output } = await runner.execute(task);
+        const { output } = await executeTask(runner, task);
         expect(output.result).toBeUndefined();
       });
     });
@@ -567,7 +597,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      const { output } = await runner.execute(task);
+      const { output } = await executeTask(runner, task);
       expect(output.links).toEqual([
         { title: 'Always', url: 'https://example.com' },
       ]);
@@ -584,7 +614,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      const { output } = await runner.execute(task);
+      const { output } = await executeTask(runner, task);
       expect(output.links).toEqual([
         { title: 'Always', url: 'https://example.com' },
       ]);
@@ -598,7 +628,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      const { output } = await runner.execute(task);
+      const { output } = await executeTask(runner, task);
       expect(output.links).toEqual([
         { title: 'Visible', url: 'https://visible.com' },
       ]);
@@ -624,7 +654,7 @@ describe('NunjucksWorkflowRunner', () => {
         parameters: { enableCI: 'No' },
       });
 
-      const { output } = await runner.execute(task);
+      const { output } = await executeTask(runner, task);
       expect(output.links).toEqual([]);
     });
 
@@ -643,7 +673,7 @@ describe('NunjucksWorkflowRunner', () => {
         parameters: { enableCI: 'Yes' },
       });
 
-      const { output } = await runner.execute(task);
+      const { output } = await executeTask(runner, task);
       expect(output.links).toEqual([
         { title: 'CI', url: 'https://ci.example.com' },
       ]);
@@ -666,7 +696,7 @@ describe('NunjucksWorkflowRunner', () => {
         parameters: { show: true },
       });
 
-      const { output } = await runner.execute(task);
+      const { output } = await executeTask(runner, task);
       expect(output.text).toEqual([
         { title: 'Always', content: 'visible' },
         { title: 'Conditional', content: 'conditional' },
@@ -682,7 +712,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      const { output } = await runner.execute(task);
+      const { output } = await executeTask(runner, task);
       expect((output.links as JsonArray)[0]).not.toHaveProperty('if');
       expect((output.text as JsonArray)[0]).not.toHaveProperty('if');
     });
@@ -746,7 +776,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -777,7 +807,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(logger.error).not.toHaveBeenCalled();
     });
@@ -807,7 +837,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -839,7 +869,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler).toHaveBeenCalledWith(
         expect.objectContaining({ input: { foo: { bar: 'BACKSTAGE' } } }),
@@ -865,7 +895,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       const { input } = fakeActionHandler.mock.calls[0][0];
       expect(input).toEqual({
@@ -900,7 +930,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler).toHaveBeenCalledWith(
         expect.objectContaining({ input: { foo: 'nested' } }),
@@ -927,7 +957,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler).toHaveBeenCalledWith(
         expect.objectContaining({ input: { foo: 1 } }),
@@ -976,7 +1006,7 @@ describe('NunjucksWorkflowRunner', () => {
           });
         },
       };
-      const result = await runner.execute(task);
+      const result = await executeTask(runner, task);
 
       expect(result.output.key1).toEqual('initial');
       expect(result.output.key2).toEqual('updated');
@@ -1005,7 +1035,7 @@ describe('NunjucksWorkflowRunner', () => {
         }),
       );
 
-      const execution = runner.execute(task);
+      const execution = executeTask(runner, task);
       await updateStarted.promise;
       await new Promise(resolve => setImmediate(resolve));
 
@@ -1029,7 +1059,9 @@ describe('NunjucksWorkflowRunner', () => {
         updateCheckpoint,
       );
 
-      await expect(runner.execute(task)).rejects.toMatchObject({
+      const projectedError = await executeTask(runner, task).catch(e => e);
+      expect(projectedError).not.toBe(persistenceError);
+      expect(projectedError).toMatchObject({
         name: 'Error',
         message: 'checkpoint persistence failed',
       });
@@ -1085,7 +1117,7 @@ describe('NunjucksWorkflowRunner', () => {
         updateCheckpoint,
       };
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(restoredValues).toEqual([false, 0, '']);
       expect(checkpointCallback).not.toHaveBeenCalled();
@@ -1113,7 +1145,7 @@ describe('NunjucksWorkflowRunner', () => {
         serializeWorkspace,
       );
 
-      const execution = runner.execute(task).then(
+      const execution = executeTask(runner, task).then(
         () => ({ error: undefined }),
         error => ({ error }),
       );
@@ -1219,7 +1251,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      const { output } = await runner.execute(task);
+      const { output } = await executeTask(runner, task);
 
       expect(output.foo).toEqual('BACKSTAGE');
     });
@@ -1240,7 +1272,7 @@ describe('NunjucksWorkflowRunner', () => {
         ],
       });
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1385,6 +1417,125 @@ describe('NunjucksWorkflowRunner', () => {
       );
     });
 
+    it('registers a native object key from each before validation can expose it', async () => {
+      const nativeObjectRunner = new NunjucksWorkflowRunner({
+        actionRegistry,
+        integrations,
+        workingDirectory: mockDir.path,
+        logger,
+        permissions: mockedPermissionApi,
+        templateCapabilities: {
+          filters: {
+            secretObject: value => ({
+              [`projected-${String(value).toUpperCase()}`]: 'value',
+            }),
+          },
+          globals: {},
+        },
+        metrics: metricsServiceMock.mock(),
+      });
+      const task = createMockTaskWithSpec(
+        {
+          steps: [
+            {
+              id: 'test',
+              name: 'name',
+              action: 'jest-validated-action',
+              each: '${{ secrets.secret | secretObject }}',
+              input: { foo: 'not-a-number' },
+            },
+          ],
+        },
+        { secret: 'derived-secret-key' },
+      );
+      const persisted = new Set<string>();
+      const appendTaskRedactions = jest.fn(async (values: Iterable<string>) => {
+        for (const value of values) {
+          persisted.add(value);
+        }
+      });
+      const persistentTask = Object.assign(task, {
+        getTaskRedactions: async () => Array.from(persisted),
+        appendTaskRedactions,
+      });
+      const context = await TaskRunContext.create({
+        task: persistentTask,
+        logger,
+        systemSecrets: {
+          subscribe: () => ({ secrets: new Set(), unsubscribe() {} }),
+        },
+        environment: await nativeObjectRunner.getEnvironmentConfig(),
+        loadEnvironment: () => nativeObjectRunner.getEnvironmentConfig(),
+      });
+
+      let error: unknown;
+      try {
+        await nativeObjectRunner.execute(context);
+      } catch (caught) {
+        error = caught;
+      } finally {
+        await context.flushRedactions({ requirePersistence: true });
+        await context.dispose();
+      }
+
+      expect(error).toBeInstanceOf(Error);
+      expect(context.redacter.redactError(error).message).toContain(
+        'jest-validated-action[***]',
+      );
+      expect(context.redacter.redactError(error).message).not.toContain(
+        'projected-DERIVED-SECRET-KEY',
+      );
+      expect(appendTaskRedactions).toHaveBeenCalledWith(
+        expect.arrayContaining(['projected-DERIVED-SECRET-KEY']),
+      );
+
+      const recovered = await TaskRunContext.create({
+        task: Object.assign(createMockTaskWithSpec({ steps: [] }), {
+          secrets: undefined,
+          getTaskRedactions: async () => Array.from(persisted),
+          appendTaskRedactions,
+        }),
+        logger,
+        systemSecrets: {
+          subscribe: () => ({ secrets: new Set(), unsubscribe() {} }),
+        },
+        environment: { parameters: {} },
+        loadEnvironment: async () => ({ parameters: {} }),
+      });
+      expect(
+        recovered.redacter.redactString('projected-DERIVED-SECRET-KEY'),
+      ).toBe('***');
+      await recovered.dispose();
+    });
+
+    // eslint-disable-next-line jest/expect-expect
+    it('lets actions register newly generated sensitive keys and values', async () => {
+      actionRegistry.register(
+        createTemplateAction({
+          id: 'register-secret',
+          handler: async ctx => {
+            ctx.registerSensitiveValue({
+              'generated-secret-key': 'generated-secret-value',
+            });
+            ctx.logger.info('generated-secret-key=generated-secret-value');
+          },
+        }),
+      );
+      const task = createMockTaskWithSpec({
+        steps: [
+          {
+            id: 'test',
+            name: 'name',
+            action: 'register-secret',
+          },
+        ],
+      });
+
+      await executeTask(runner, task);
+
+      expectTaskLog('info: ***=***');
+    });
+
     // eslint-disable-next-line jest/expect-expect
     it('should redact secrets that are passed with the task', async () => {
       actionRegistry.register({
@@ -1423,7 +1574,7 @@ describe('NunjucksWorkflowRunner', () => {
         { secret: 'my-secret-value' },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expectTaskLog('info: ***');
     });
@@ -1593,7 +1744,7 @@ describe('NunjucksWorkflowRunner', () => {
         { secret: 'my-secret-value' },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expectTaskLog('info: ***');
     });
@@ -1636,7 +1787,7 @@ describe('NunjucksWorkflowRunner', () => {
         { secret: 'my-secret-value' },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expectTaskLog('info: *** {"thing":"***"}');
     });
@@ -1679,7 +1830,7 @@ describe('NunjucksWorkflowRunner', () => {
         { backstageToken: 'header.payload.signature' },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expectTaskLog('info: ***');
     });
@@ -1722,7 +1873,7 @@ describe('NunjucksWorkflowRunner', () => {
         { mySecret: 'super-secret-token' },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expectTaskLog('info: ***');
     });
@@ -1766,7 +1917,7 @@ describe('NunjucksWorkflowRunner', () => {
         { backstageToken: 'header.payload.signature' },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expectTaskLog('info: ***');
     });
@@ -1809,11 +1960,12 @@ describe('NunjucksWorkflowRunner', () => {
         {},
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expectTaskLog('info: ***');
     });
 
+    // eslint-disable-next-line jest/expect-expect
     it('should not redact non-secret values in rendered input', async () => {
       actionRegistry.register({
         id: 'log-secret',
@@ -1849,7 +2001,7 @@ describe('NunjucksWorkflowRunner', () => {
         parameters: { serviceName: 'my-service' },
       });
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expectTaskLog('info: my-service');
     });
@@ -1904,7 +2056,7 @@ describe('NunjucksWorkflowRunner', () => {
         { token: 'aaa.bbb.ccc' },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expectTaskLog('info: ***');
     });
@@ -1948,7 +2100,7 @@ describe('NunjucksWorkflowRunner', () => {
         { token: 'my-secret' },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expectTaskLog('info: ***');
     });
@@ -1991,7 +2143,7 @@ describe('NunjucksWorkflowRunner', () => {
         { s1: 'first-secret', s2: 'second.secret' },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expectTaskLog('info: *** ***');
     });
@@ -2031,7 +2183,7 @@ describe('NunjucksWorkflowRunner', () => {
         { backstageToken: 'header.payload.signature' },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -2058,7 +2210,7 @@ describe('NunjucksWorkflowRunner', () => {
           colors,
         },
       });
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       colors.forEach((color, idx) => {
         expectTaskLog(
@@ -2094,7 +2246,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
         secrets,
       );
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       Object.values(secrets).forEach((secret, idx) => {
         expectTaskLog(
@@ -2219,7 +2371,7 @@ describe('NunjucksWorkflowRunner', () => {
           settings: [{ color: 'blue' }],
         },
       });
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expectTaskLog(
         'info: Running step each: {"key":"0","value":"[object Object]"}',
@@ -2257,7 +2409,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
         secrets,
       );
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       Object.values(secrets).forEach((secret, idx) => {
         expectTaskLog(
@@ -2290,7 +2442,7 @@ describe('NunjucksWorkflowRunner', () => {
           settings,
         },
       });
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       for (const [key, value] of Object.entries(settings)) {
         expectTaskLog(
@@ -2323,7 +2475,7 @@ describe('NunjucksWorkflowRunner', () => {
           conditions,
         },
       });
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       truthyConditions.forEach((condition, idx) => {
         expectTaskLog(
@@ -2364,7 +2516,7 @@ describe('NunjucksWorkflowRunner', () => {
           numbers,
         },
       });
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       numbers.forEach((foo, idx) => {
         expectTaskLog(
@@ -2398,7 +2550,7 @@ describe('NunjucksWorkflowRunner', () => {
           ],
         },
       });
-      await expect(runner.execute(task)).rejects.toThrow(
+      await expect(executeTask(runner, task)).rejects.toThrow(
         'Invalid input passed to action jest-validated-action[1], instance requires property "foo"',
       );
       expect(fakeActionHandler).not.toHaveBeenCalled();
@@ -2418,7 +2570,7 @@ describe('NunjucksWorkflowRunner', () => {
           parameters: { data: value },
         });
 
-        await expect(runner.execute(task)).rejects.toThrow(
+        await expect(executeTask(runner, task)).rejects.toThrow(
           'must resolve to an array or object',
         );
       }
@@ -2440,7 +2592,7 @@ describe('NunjucksWorkflowRunner', () => {
           ],
         });
 
-        await expect(runner.execute(task)).rejects.toThrow(
+        await expect(executeTask(runner, task)).rejects.toThrow(
           'must resolve to an array or object',
         );
       }
@@ -2460,7 +2612,7 @@ describe('NunjucksWorkflowRunner', () => {
           },
         ],
       });
-      await expect(runner.execute(task)).rejects.toThrow(
+      await expect(executeTask(runner, task)).rejects.toThrow(
         'Invalid value on action jest-validated-action.each parameter, "${{parameters.data}}" cannot be resolved to a value',
       );
       expect(fakeActionHandler).not.toHaveBeenCalled();
@@ -2483,7 +2635,7 @@ describe('NunjucksWorkflowRunner', () => {
         { foo: 'bar' },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -2510,7 +2662,7 @@ describe('NunjucksWorkflowRunner', () => {
         { foo: 'bar' },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -2538,7 +2690,7 @@ describe('NunjucksWorkflowRunner', () => {
         { foo: 'bar', AWS_ACCESS_KEY: 'another-value-from-task' },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -2572,7 +2724,7 @@ describe('NunjucksWorkflowRunner', () => {
         { foo: 'bar' },
       );
 
-      const executedTask = await runner.execute(task);
+      const executedTask = await executeTask(runner, task);
 
       expect(executedTask.output.b).toBeUndefined();
       expect(executedTask.output.c).toBeUndefined();
@@ -2602,7 +2754,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      const { output } = await runner.execute(task);
+      const { output } = await executeTask(runner, task);
 
       expect(output.foo).toEqual('bob user:default/guest');
     });
@@ -2627,7 +2779,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      const { output } = await runner.execute(task);
+      const { output } = await executeTask(runner, task);
 
       expect(output.foo).toEqual({
         host: 'github.com',
@@ -2655,7 +2807,7 @@ describe('NunjucksWorkflowRunner', () => {
           },
         });
 
-        const { output } = await runner.execute(task);
+        const { output } = await executeTask(runner, task);
 
         expect(output.foo).toEqual({
           kind: 'component',
@@ -2682,7 +2834,7 @@ describe('NunjucksWorkflowRunner', () => {
           },
         });
 
-        const { output } = await runner.execute(task);
+        const { output } = await executeTask(runner, task);
 
         expect(output.foo).toEqual({
           kind: 'user',
@@ -2709,7 +2861,7 @@ describe('NunjucksWorkflowRunner', () => {
           },
         });
 
-        const { output } = await runner.execute(task);
+        const { output } = await executeTask(runner, task);
 
         expect(output.foo).toEqual({
           kind: 'user',
@@ -2736,7 +2888,7 @@ describe('NunjucksWorkflowRunner', () => {
           },
         });
 
-        const { output } = await runner.execute(task);
+        const { output } = await executeTask(runner, task);
 
         expect(output.foo).toEqual({
           kind: 'user',
@@ -2765,7 +2917,7 @@ describe('NunjucksWorkflowRunner', () => {
             },
           });
 
-          const { output } = await runner.execute(task);
+          const { output } = await executeTask(runner, task);
 
           expect(output.foo).toEqual({
             kind: 'user',
@@ -2793,7 +2945,7 @@ describe('NunjucksWorkflowRunner', () => {
           },
         });
 
-        const { output } = await runner.execute(task);
+        const { output } = await executeTask(runner, task);
 
         expect(output.foo).toEqual(
           `\${{ parameters.entity | parseEntityRef({ defaultNamespace:"namespace-b" }) }}`,
@@ -2819,7 +2971,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      const { output } = await runner.execute(task);
+      const { output } = await executeTask(runner, task);
 
       expect(output.foo).toEqual('component');
     });
@@ -2848,7 +3000,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      const { output } = await runner.execute(task);
+      const { output } = await executeTask(runner, task);
 
       expect(output.foo).toEqual('component');
     });
@@ -2873,7 +3025,7 @@ describe('NunjucksWorkflowRunner', () => {
         true,
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler.mock.calls[0][0].isDryRun).toEqual(true);
     });
@@ -2900,7 +3052,7 @@ describe('NunjucksWorkflowRunner', () => {
         true,
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler.mock.calls[0][0].isDryRun).toEqual(true);
       expect(
@@ -2930,7 +3082,7 @@ describe('NunjucksWorkflowRunner', () => {
         true,
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler.mock.calls[0][0].isDryRun).toEqual(true);
       expect(fakeActionHandler.mock.calls[0][0].step.id).toEqual('test');
@@ -2966,7 +3118,7 @@ describe('NunjucksWorkflowRunner', () => {
         true,
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       const handlerCall = dryRunHandler.mock.calls[0][0];
       expect(handlerCall.input.envSecret).toBeUndefined();
@@ -2991,7 +3143,7 @@ describe('NunjucksWorkflowRunner', () => {
         ],
       });
 
-      await expect(runner.execute(task)).rejects.toThrow(
+      await expect(executeTask(runner, task)).rejects.toThrow(
         /Unauthorized action: jest-validated-action. The action is not allowed/,
       );
       expect(fakeActionHandler).not.toHaveBeenCalled();
@@ -3195,7 +3347,7 @@ describe('NunjucksWorkflowRunner', () => {
         ],
       });
 
-      await expect(runner.execute(task)).rejects.toThrow(
+      await expect(executeTask(runner, task)).rejects.toThrow(
         'Unauthorized action: jest-validated-action. The action is not allowed.',
       );
       expect(fakeActionHandler).toHaveBeenCalled();
@@ -3420,7 +3572,7 @@ describe('NunjucksWorkflowRunner', () => {
         ],
       });
 
-      await expect(runner.execute(task)).rejects.toThrow('step failed');
+      await expect(executeTask(runner, task)).rejects.toThrow('step failed');
       expect(cleanupHandler).toHaveBeenCalledTimes(1);
     });
 
@@ -3441,7 +3593,7 @@ describe('NunjucksWorkflowRunner', () => {
         ],
       });
 
-      await expect(runner.execute(task)).rejects.toThrow('step failed');
+      await expect(executeTask(runner, task)).rejects.toThrow('step failed');
       expect(cleanupHandler).toHaveBeenCalledTimes(1);
     });
 
@@ -3462,7 +3614,7 @@ describe('NunjucksWorkflowRunner', () => {
         ],
       });
 
-      await runner.execute(task);
+      await executeTask(runner, task);
       expect(fakeActionHandler).toHaveBeenCalledTimes(1);
       expect(cleanupHandler).not.toHaveBeenCalled();
     });
@@ -3484,7 +3636,7 @@ describe('NunjucksWorkflowRunner', () => {
         ],
       });
 
-      await expect(runner.execute(task)).rejects.toThrow('step failed');
+      await expect(executeTask(runner, task)).rejects.toThrow('step failed');
       expect(cleanupHandler).not.toHaveBeenCalled();
     });
 
@@ -3510,7 +3662,7 @@ describe('NunjucksWorkflowRunner', () => {
         ],
       });
 
-      await expect(runner.execute(task)).rejects.toThrow('step failed');
+      await expect(executeTask(runner, task)).rejects.toThrow('step failed');
       expect(cleanupHandler).toHaveBeenCalledTimes(1);
       // step3 should not run because it has no status check function
       expect(fakeActionHandler).not.toHaveBeenCalled();
@@ -3551,7 +3703,7 @@ describe('NunjucksWorkflowRunner', () => {
       });
 
       // Should throw the first error (from step1)
-      await expect(runner.execute(task)).rejects.toThrow('step failed');
+      await expect(executeTask(runner, task)).rejects.toThrow('step failed');
       expect(failingCleanup).toHaveBeenCalledTimes(1);
       expect(cleanupHandler).toHaveBeenCalledTimes(1);
     });
@@ -3602,7 +3754,7 @@ describe('NunjucksWorkflowRunner', () => {
       });
 
       // Should throw the first error (from step1)
-      await expect(runner.execute(task)).rejects.toThrow('step failed');
+      await expect(executeTask(runner, task)).rejects.toThrow('step failed');
 
       // All cleanup handlers should have been called
       expect(failingCleanup2).toHaveBeenCalledTimes(1);
@@ -3611,12 +3763,20 @@ describe('NunjucksWorkflowRunner', () => {
       // Subsequent errors should be logged
       expect(logger.error).toHaveBeenCalledWith(
         'Additional error in step step2 (First cleanup): second cleanup failed',
-        secondCleanupError,
+        expect.objectContaining({
+          name: 'Error',
+          message: 'second cleanup failed',
+        }),
       );
+      expect(logger.error.mock.calls[0][1]).not.toBe(secondCleanupError);
       expect(logger.error).toHaveBeenCalledWith(
         'Additional error in step step3 (Second cleanup): third cleanup failed',
-        thirdCleanupError,
+        expect.objectContaining({
+          name: 'Error',
+          message: 'third cleanup failed',
+        }),
       );
+      expect(logger.error.mock.calls[1][1]).not.toBe(thirdCleanupError);
 
       // Summary warning should be logged
       expect(logger.warn).toHaveBeenCalledWith(
@@ -3676,7 +3836,7 @@ describe('NunjucksWorkflowRunner', () => {
         ],
       });
 
-      await expect(runner.execute(task)).rejects.toThrow('step failed');
+      await expect(executeTask(runner, task)).rejects.toThrow('step failed');
 
       // Verify execution order and counts
       expect(fakeActionHandler).toHaveBeenCalledTimes(1); // step1
@@ -3772,7 +3932,7 @@ describe('NunjucksWorkflowRunner', () => {
       });
       task.updateStepState = jest.fn();
 
-      const result = await recoveryRunner.execute(task);
+      const result = await executeTask(recoveryRunner, task);
 
       expect(fakeActionHandler).toHaveBeenCalledTimes(1);
       expect(result.output.fromStep1).toBe('recovered-value');
@@ -3799,7 +3959,7 @@ describe('NunjucksWorkflowRunner', () => {
       task.getTaskState = jest.fn().mockResolvedValue(undefined);
       task.updateStepState = jest.fn();
 
-      await recoveryRunner.execute(task);
+      await executeTask(recoveryRunner, task);
 
       expect(fakeActionHandler).toHaveBeenCalledTimes(2);
       expect(task.updateStepState).toHaveBeenCalledTimes(2);
@@ -3813,7 +3973,7 @@ describe('NunjucksWorkflowRunner', () => {
       });
       task.updateStepState = jest.fn();
 
-      await recoveryRunner.execute(task);
+      await executeTask(recoveryRunner, task);
 
       expect(task.updateStepState).toHaveBeenCalledWith({
         stepId: 'step1',
@@ -3836,7 +3996,7 @@ describe('NunjucksWorkflowRunner', () => {
         callOrder.push('updateStepState');
       });
 
-      await recoveryRunner.execute(task);
+      await executeTask(recoveryRunner, task);
 
       expect(callOrder).toEqual(['serializeWorkspace', 'updateStepState']);
     });
@@ -3852,7 +4012,7 @@ describe('NunjucksWorkflowRunner', () => {
         .mockRejectedValue(new Error('workspace persistence failed'));
       task.updateStepState = jest.fn();
 
-      await expect(recoveryRunner.execute(task)).rejects.toThrow(
+      await expect(executeTask(recoveryRunner, task)).rejects.toThrow(
         'workspace persistence failed',
       );
       expect(task.serializeWorkspace).toHaveBeenCalledTimes(1);
@@ -3884,7 +4044,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      await recoveryRunner.execute(task);
+      await executeTask(recoveryRunner, task);
 
       expect(fakeActionHandler).toHaveBeenCalledTimes(1);
     });
@@ -3909,7 +4069,7 @@ describe('NunjucksWorkflowRunner', () => {
       });
       task.emitLog = jest.fn();
 
-      await recoveryRunner.execute(task);
+      await executeTask(recoveryRunner, task);
 
       expect(task.emitLog).toHaveBeenCalledWith(
         expect.stringContaining('1 step(s) already completed'),
@@ -3942,7 +4102,7 @@ describe('NunjucksWorkflowRunner', () => {
       });
       task.emitLog = jest.fn();
 
-      await recoveryRunner.execute(task);
+      await executeTask(recoveryRunner, task);
 
       expect(task.emitLog).toHaveBeenCalledWith(expect.any(String), {
         stepId: 'step1',
@@ -3959,7 +4119,7 @@ describe('NunjucksWorkflowRunner', () => {
       task.updateStepState = jest.fn();
 
       // The default `runner` is configured without task recovery enabled.
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler).toHaveBeenCalledTimes(1);
       expect(task.updateStepState).not.toHaveBeenCalled();
@@ -3985,7 +4145,7 @@ describe('NunjucksWorkflowRunner', () => {
         },
       });
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       // Both steps run again; the persisted completed state is ignored so no
       // step is skipped.

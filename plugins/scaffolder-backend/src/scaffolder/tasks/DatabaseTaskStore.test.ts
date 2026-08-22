@@ -66,6 +66,111 @@ describe('DatabaseTaskStore', () => {
     const client = await manager.getClient();
     expect(client.schema.hasTable('tasks')).toBeTruthy();
     expect(client.schema.hasTable('task_events')).toBeTruthy();
+    expect(client.schema.hasTable('task_redactions')).toBeTruthy();
+  });
+
+  describe('learned redactions', () => {
+    it('seeds task and credential values when the task is created', async () => {
+      const { store } = await createStore(eventsService);
+      const { taskId } = await store.createTask({
+        spec: {
+          parameters: { duplicated: 'task-secret' },
+        } as unknown as TaskSpec,
+        secrets: {
+          task: 'task-secret',
+          __initiatorCredentials: JSON.stringify({ token: 'credential-token' }),
+        },
+      });
+
+      expect(await store.getTaskRedactions({ taskId })).toEqual(
+        expect.arrayContaining(['task-secret', 'credential-token']),
+      );
+      expect(
+        JSON.stringify((eventsService.publish as jest.Mock).mock.calls),
+      ).not.toContain('task-secret');
+    });
+
+    it('appends values idempotently without exposing them through task projections', async () => {
+      const { store } = await createStore(eventsService);
+      const { taskId } = await store.createTask({
+        spec: {} as TaskSpec,
+        createdBy: 'me',
+      });
+
+      expect(await store.getTaskRedactions({ taskId })).toEqual([]);
+      expect(eventsService.publish).toHaveBeenCalledWith({
+        topic: 'scaffolder.task',
+        eventPayload: {
+          id: taskId,
+          spec: {},
+          createdBy: 'me',
+          status: 'open',
+        },
+      });
+
+      await store.appendTaskRedactions({
+        taskId,
+        values: ['derived-secret', 'derived-secret', 'second-secret'],
+      });
+
+      expect(await store.getTaskRedactions({ taskId })).toEqual([
+        'derived-secret',
+        'second-secret',
+      ]);
+      expect(JSON.stringify(await store.getTask(taskId))).not.toContain(
+        'derived-secret',
+      );
+      expect(JSON.stringify(await store.list({}))).not.toContain(
+        'derived-secret',
+      );
+      expect(
+        JSON.stringify((eventsService.publish as jest.Mock).mock.calls),
+      ).not.toContain('derived-secret');
+    });
+
+    it('retains values through completion, retry, and a new claim', async () => {
+      const { store } = await createStore(undefined, true);
+      const { taskId } = await store.createTask({
+        spec: {} as TaskSpec,
+        secrets: { original: 'task-secret' },
+      });
+      await store.appendTaskRedactions({
+        taskId,
+        values: ['learned-secret'],
+      });
+      await store.claimTask();
+      await store.completeTask({
+        taskId,
+        status: 'failed',
+        eventBody: { message: 'failed' },
+      });
+
+      await store.retryTask({
+        taskId,
+        secrets: { replacement: 'replacement-secret' },
+      });
+      await store.claimTask();
+
+      expect(await store.getTaskRedactions({ taskId })).toEqual([
+        'task-secret',
+        'learned-secret',
+        'replacement-secret',
+      ]);
+    });
+
+    it('fails closed for task rows without a redaction record', async () => {
+      const { store, manager } = await createStore();
+      const { taskId } = await store.createTask({ spec: {} as TaskSpec });
+      const client = await manager.getClient();
+      await client('task_redactions').where({ task_id: taskId }).del();
+
+      await expect(store.getTaskRedactions({ taskId })).rejects.toThrow(
+        'Task redaction history is missing',
+      );
+      await expect(
+        store.appendTaskRedactions({ taskId, values: ['new-secret'] }),
+      ).rejects.toThrow('Task redaction history is missing');
+    });
   });
 
   it('should list all created tasks', async () => {
@@ -534,11 +639,11 @@ describe('DatabaseTaskStore', () => {
       topic: 'scaffolder.task',
       eventPayload: {
         id: taskId,
+        spec: {},
         status: 'processing',
         createdAt: expect.any(String),
         lastHeartbeatAt: null,
         createdBy: 'me',
-        spec: {},
       },
     });
   });

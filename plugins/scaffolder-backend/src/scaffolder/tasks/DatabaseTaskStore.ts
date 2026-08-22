@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { JsonObject } from '@backstage/types';
+import { JsonObject, JsonValue } from '@backstage/types';
 import {
   DatabaseService,
   resolvePackagePath,
@@ -53,6 +53,7 @@ import {
 } from '@backstage/plugin-permission-node';
 import { TaskFilters } from '@backstage/plugin-scaffolder-node';
 import { compact } from 'lodash';
+import { TaskRedacter } from './TaskRedacter';
 
 const migrationsDir = resolvePackagePath(
   '@backstage/plugin-scaffolder-backend',
@@ -78,6 +79,51 @@ export type RawDbTaskEventRow = {
   event_type: TaskEventType;
   created_at: string;
 };
+
+type RawDbTaskRedactionsRow = {
+  task_id: string;
+  values: string;
+};
+
+function collectTaskSecretValues(secrets: TaskSecrets | undefined): string[] {
+  const values: string[] = [];
+  const visit = (value: JsonValue): void => {
+    if (typeof value === 'string') {
+      values.push(value);
+    } else if (Array.isArray(value)) {
+      value.forEach(visit);
+    } else if (value && typeof value === 'object') {
+      Object.values(value).forEach(child => {
+        if (child !== undefined) {
+          visit(child);
+        }
+      });
+    }
+  };
+  visit((secrets ?? {}) as JsonValue);
+  const serializedCredentials = secrets?.__initiatorCredentials;
+  if (serializedCredentials) {
+    try {
+      visit(JSON.parse(serializedCredentials) as JsonValue);
+    } catch {
+      // The serialized value itself is still retained above. Task execution
+      // will fail safely if it cannot parse the credential envelope.
+    }
+  }
+  return Array.from(
+    new Set(
+      values.map(value => value.trim()).filter(value => value.length > 1),
+    ),
+  );
+}
+
+function projectTaskSpec(spec: TaskSpec, secrets: TaskSecrets | undefined) {
+  const redacter = new TaskRedacter();
+  redacter.add(collectTaskSecretValues(secrets));
+  return redacter.redactJson(
+    spec as unknown as JsonValue,
+  ) as unknown as TaskSpec;
+}
 
 /**
  * DatabaseTaskStore
@@ -160,6 +206,23 @@ export class DatabaseTaskStore implements TaskStore {
     } catch (error) {
       throw new Error(
         `Failed to parse secrets of task '${taskRow.id}', ${error}`,
+      );
+    }
+  }
+
+  private parseTaskRedactions(values: string, taskId: string): string[] {
+    try {
+      const parsed = JSON.parse(values);
+      if (
+        !Array.isArray(parsed) ||
+        parsed.some(value => typeof value !== 'string')
+      ) {
+        throw new TypeError('expected an array of strings');
+      }
+      return parsed;
+    } catch (error) {
+      throw new Error(
+        `Failed to parse redactions of task '${taskId}', ${error}`,
       );
     }
   }
@@ -404,19 +467,25 @@ export class DatabaseTaskStore implements TaskStore {
     options: TaskStoreCreateTaskOptions,
   ): Promise<TaskStoreCreateTaskResult> {
     const taskId = uuid();
-    await this.db<RawDbTaskRow>('tasks').insert({
-      id: taskId,
-      spec: JSON.stringify(options.spec),
-      secrets: options.secrets ? JSON.stringify(options.secrets) : undefined,
-      created_by: options.createdBy ?? null,
-      status: 'open',
+    await this.db.transaction(async tx => {
+      await tx<RawDbTaskRow>('tasks').insert({
+        id: taskId,
+        spec: JSON.stringify(options.spec),
+        secrets: options.secrets ? JSON.stringify(options.secrets) : undefined,
+        created_by: options.createdBy ?? null,
+        status: 'open',
+      });
+      await tx<RawDbTaskRedactionsRow>('task_redactions').insert({
+        task_id: taskId,
+        values: JSON.stringify(collectTaskSecretValues(options.secrets)),
+      });
     });
 
     this.events?.publish({
       topic: 'scaffolder.task',
       eventPayload: {
         id: taskId,
-        spec: options.spec,
+        spec: projectTaskSpec(options.spec, options.secrets),
         createdBy: options.createdBy,
         status: 'open',
       },
@@ -477,13 +546,20 @@ export class DatabaseTaskStore implements TaskStore {
         createdBy: task.created_by ?? undefined,
         state: this.getState(task),
       };
+      const secrets = this.parseTaskSecrets(task);
 
       this.events?.publish({
         topic: 'scaffolder.task',
-        eventPayload: ret,
+        eventPayload: {
+          id: ret.id,
+          spec: projectTaskSpec(ret.spec, secrets),
+          status: ret.status,
+          lastHeartbeatAt: ret.lastHeartbeatAt,
+          createdAt: ret.createdAt,
+          createdBy: ret.createdBy,
+        },
       });
 
-      const secrets = this.parseTaskSecrets(task);
       return { ...ret, secrets };
     });
   }
@@ -571,7 +647,6 @@ export class DatabaseTaskStore implements TaskStore {
             lastHeartbeatAt: task.last_heartbeat_at,
             createdAt: task.created_at,
             createdBy: task.created_by,
-            state: this.getState(task),
           },
         });
 
@@ -650,6 +725,52 @@ export class DatabaseTaskStore implements TaskStore {
           state: serializedState,
         });
     }
+  }
+
+  async getTaskRedactions(options: { taskId: string }): Promise<string[]> {
+    const [result] = await this.db<RawDbTaskRedactionsRow>('task_redactions')
+      .where({ task_id: options.taskId })
+      .select('values');
+    if (!result) {
+      throw new Error(
+        `Task redaction history is missing for task '${options.taskId}'`,
+      );
+    }
+    return this.parseTaskRedactions(result.values, options.taskId);
+  }
+
+  async appendTaskRedactions(options: {
+    taskId: string;
+    values: Iterable<string>;
+  }): Promise<void> {
+    const additions = Array.from(options.values, value => value.trim()).filter(
+      value => value.length > 1,
+    );
+    if (additions.length === 0) {
+      return;
+    }
+
+    await this.db.transaction(async tx => {
+      const [result] = await tx<RawDbTaskRedactionsRow>('task_redactions')
+        .where({ task_id: options.taskId })
+        .select('values')
+        .forUpdate();
+      if (!result) {
+        throw new Error(
+          `Task redaction history is missing for task '${options.taskId}'`,
+        );
+      }
+      const current = this.parseTaskRedactions(result.values, options.taskId);
+      const values = Array.from(new Set([...current, ...additions]));
+      const updated = await tx<RawDbTaskRedactionsRow>('task_redactions')
+        .where({ task_id: options.taskId })
+        .update({ values: JSON.stringify(values) });
+      if (updated !== 1) {
+        throw new Error(
+          `Task redaction history is missing for task '${options.taskId}'`,
+        );
+      }
+    });
   }
 
   async listEvents(
@@ -778,6 +899,27 @@ export class DatabaseTaskStore implements TaskStore {
 
       if (Number(updateCount) !== 1) {
         throw new ConflictError(`Task with taskId ${taskId} cannot be retried`);
+      }
+
+      if (secrets) {
+        const [history] = await tx<RawDbTaskRedactionsRow>('task_redactions')
+          .where({ task_id: taskId })
+          .select('values')
+          .forUpdate();
+        if (!history) {
+          throw new Error(
+            `Task redaction history is missing for task '${taskId}'`,
+          );
+        }
+        const values = Array.from(
+          new Set([
+            ...this.parseTaskRedactions(history.values, taskId),
+            ...collectTaskSecretValues(secrets),
+          ]),
+        );
+        await tx<RawDbTaskRedactionsRow>('task_redactions')
+          .where({ task_id: taskId })
+          .update({ values: JSON.stringify(values) });
       }
 
       const [task] = await tx<RawDbTaskRow>('tasks')

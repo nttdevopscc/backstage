@@ -28,6 +28,7 @@ import {
   TemplateFilter,
   TemplateGlobal,
   SerializedTaskEvent,
+  TemplateAction,
 } from '@backstage/plugin-scaffolder-node';
 import { TaskSpec } from '@backstage/plugin-scaffolder-common';
 import { JsonValue } from '@backstage/types';
@@ -48,7 +49,7 @@ import {
   createTemplateGlobalValue,
 } from '@backstage/plugin-scaffolder-node/alpha';
 import { catalogServiceMock } from '@backstage/plugin-catalog-node/testUtils';
-import { DatabaseService } from '@backstage/backend-plugin-api';
+import { AuditorService, DatabaseService } from '@backstage/backend-plugin-api';
 import { createDebugLogAction } from '../scaffolder/actions/builtin';
 import { ScmIntegrations } from '@backstage/integration';
 import {
@@ -57,13 +58,22 @@ import {
   extractGlobalValueMetadata,
 } from '../util/templating';
 import { createDefaultFilters } from '../lib/templating/filters/createDefaultFilters';
-import { createRouter } from './router';
+import { createRequestRedaction, createRouter } from './router';
 import { DatabaseTaskStore } from '../scaffolder/tasks/DatabaseTaskStore';
 import {
   actionsRegistryServiceMock,
   metricsServiceMock,
 } from '@backstage/backend-test-utils/alpha';
 import { ActionsService } from '@backstage/backend-plugin-api/alpha';
+import fs from 'fs-extra';
+
+jest.mock('../scaffolder/tasks/SystemSecretSource', () => ({
+  SystemSecretSource: {
+    create: jest.fn(async () => ({
+      subscribe: () => ({ secrets: new Set(), unsubscribe() {} }),
+    })),
+  },
+}));
 
 function createDatabase(): DatabaseService {
   return DatabaseManager.fromConfig(
@@ -176,6 +186,8 @@ const createTestRouter = async (
       | CreatedTemplateGlobal[];
     autocompleteHandlers?: Record<string, AutocompleteHandler>;
     actionsRegistry?: ActionsService;
+    actions?: TemplateAction[];
+    auditor?: AuditorService;
     entities?: any[];
   } = {},
 ) => {
@@ -216,6 +228,7 @@ const createTestRouter = async (
     permissionsRegistry,
     auth,
     httpAuth,
+    auditor: overrides.auditor,
     events,
     additionalTemplateFilters: overrides.additionalTemplateFilters,
     additionalTemplateGlobals: overrides.additionalTemplateGlobals,
@@ -233,6 +246,7 @@ const createTestRouter = async (
         handler: async () => {},
       }),
       createDebugLogAction(),
+      ...(overrides.actions ?? []),
     ],
     actionsRegistry: overrides.actionsRegistry ?? actionsRegistryServiceMock(),
     metrics: metricsServiceMock.mock(),
@@ -255,6 +269,80 @@ describe('scaffolder router', () => {
 
   afterEach(() => {
     jest.clearAllMocks();
+  });
+
+  it('recursively registers malformed nested request secrets', () => {
+    const secret = 'nested-request-secret';
+    const redaction = createRequestRedaction({
+      request: {
+        body: {
+          secrets: { nested: { token: secret } },
+          diagnostic: secret,
+        },
+      } as express.Request,
+      systemSecrets: {
+        subscribe: () => ({
+          secrets: new Set<string>(),
+          unsubscribe() {},
+        }),
+      },
+      secrets: { nested: { token: secret } },
+    });
+
+    expect(JSON.stringify(redaction.request.body)).not.toContain(secret);
+    redaction.dispose();
+  });
+
+  it('registers authorization credentials before protecting audit requests', () => {
+    const token = 'request-bearer-secret';
+    const redaction = createRequestRedaction({
+      request: {
+        body: {},
+        headers: { authorization: `Bearer ${token}` },
+      } as express.Request,
+      systemSecrets: {
+        subscribe: () => ({
+          secrets: new Set<string>(),
+          unsubscribe() {},
+        }),
+      },
+    });
+
+    expect(JSON.stringify(redaction.request.headers)).not.toContain(token);
+    expect(redaction.redacter.redactString(`auth failed for ${token}`)).toBe(
+      'auth failed for ***',
+    );
+    redaction.dispose();
+  });
+
+  it('sanitizes errors thrown by protected audit sinks', async () => {
+    const secret = 'audit-sink-secret';
+    const redaction = createRequestRedaction({
+      request: { body: { secrets: { value: secret } } } as express.Request,
+      systemSecrets: {
+        subscribe: () => ({
+          secrets: new Set<string>(),
+          unsubscribe() {},
+        }),
+      },
+      secrets: { value: secret },
+    });
+    const event = {
+      success: jest.fn(),
+      fail: jest.fn().mockRejectedValue(
+        Object.assign(new Error(`audit failed with ${secret}`), {
+          detail: secret,
+        }),
+      ),
+    };
+
+    const protectedEvent = redaction.protectAuditorEvent(event);
+    const error = await protectedEvent
+      ?.fail({ error: new Error('task failed') })
+      .catch(e => e);
+    expect(error).toMatchObject({ message: 'audit failed with ***' });
+    expect(error).not.toHaveProperty('detail');
+    redaction.dispose();
   });
 
   describe('GET /v2/actions', () => {
@@ -768,6 +856,52 @@ describe('scaffolder router', () => {
       expect(response.body.id).toBe('a-random-id');
     });
 
+    it('redacts request bodies and thrown errors at the audit and API boundaries', async () => {
+      const secret = 'request-secret-value';
+      const auditor = mockServices.auditor.mock();
+      const auditEvent = { success: jest.fn(), fail: jest.fn() };
+      auditor.createEvent.mockResolvedValue(auditEvent);
+      const { unwrappedRouter, taskBroker } = await createTestRouter({
+        auditor,
+      });
+      const broker = taskBroker.dispatch as jest.Mocked<TaskBroker>['dispatch'];
+      broker.mockRejectedValue(
+        Object.assign(new Error(`dispatch failed with ${secret}`), {
+          cause: new Error(`nested ${secret}`),
+          detail: secret,
+        }),
+      );
+
+      const response = await request(unwrappedRouter)
+        .post('/v2/tasks')
+        .send({
+          templateRef: stringifyEntityRef({
+            kind: 'template',
+            name: 'create-react-app-template',
+          }),
+          values: {
+            requiredParameter1: 'required-value-1',
+            requiredParameter2: 'required-value-2',
+          },
+          secrets: { token: secret },
+        });
+
+      expect(response.status).toBe(500);
+      expect(JSON.stringify(response.body)).not.toContain(secret);
+      expect(
+        JSON.stringify(auditor.createEvent.mock.calls[0][0].request?.body),
+      ).not.toContain(secret);
+      expect(auditEvent.fail).toHaveBeenCalledWith({
+        error: expect.objectContaining({
+          message: 'dispatch failed with ***',
+        }),
+        meta: undefined,
+      });
+      const failedError = auditEvent.fail.mock.calls[0][0].error;
+      expect(failedError).not.toHaveProperty('cause');
+      expect(failedError).not.toHaveProperty('detail');
+    });
+
     it('return the template id', async () => {
       const { router, taskBroker } = await createTestRouter();
       const broker = taskBroker.dispatch as jest.Mocked<TaskBroker>['dispatch'];
@@ -1205,23 +1339,23 @@ describe('scaffolder router', () => {
   });
 
   describe('GET /v2/tasks/:taskId', () => {
-    it('does not divulge secrets', async () => {
+    it('uses the broker public task projection', async () => {
       const { router, taskBroker } = await createTestRouter();
       (taskBroker.get as jest.Mocked<TaskBroker>['get']).mockResolvedValue({
         id: 'a-random-id',
         spec: {} as TaskSpec,
         status: 'completed',
         createdAt: '',
-        secrets: {
-          __initiatorCredentials: JSON.stringify(credentials),
-        },
         createdBy: '',
+        secrets: { leaked: 'task-secret' },
+        state: { checkpoint: 'task-state' },
       });
 
       const response = await request(router).get(`/v2/tasks/a-random-id`);
       expect(response.status).toEqual(200);
       expect(response.body.status).toBe('completed');
       expect(response.body.secrets).toBeUndefined();
+      expect(response.body.state).toBeUndefined();
     });
 
     it('does not divulge internal task state', async () => {
@@ -1609,6 +1743,7 @@ data: {"id":1,"taskId":"a-random-id","type":"completion","createdAt":"","body":{
 
   describe('GET /v2/tasks/:taskId/events', () => {
     it('should return log messages', async () => {
+      const eventSecret = 'historical-event-secret';
       const { router, taskBroker } = await createTestRouter();
       (taskBroker.get as jest.Mocked<TaskBroker>['get']).mockResolvedValue({
         id: 'a-random-id',
@@ -1617,6 +1752,7 @@ data: {"id":1,"taskId":"a-random-id","type":"completion","createdAt":"","body":{
         createdAt: '',
         secrets: {
           __initiatorCredentials: JSON.stringify(credentials),
+          value: eventSecret,
         },
         createdBy: '',
       });
@@ -1635,7 +1771,7 @@ data: {"id":1,"taskId":"a-random-id","type":"completion","createdAt":"","body":{
                 taskId,
                 type: 'log',
                 createdAt: '',
-                body: { message: 'My log message' },
+                body: { message: `My log message ${eventSecret}` },
               },
               {
                 id: 1,
@@ -1660,7 +1796,7 @@ data: {"id":1,"taskId":"a-random-id","type":"completion","createdAt":"","body":{
           taskId: 'a-random-id',
           type: 'log',
           createdAt: '',
-          body: { message: 'My log message' },
+          body: { message: 'My log message ***' },
         },
         {
           id: 1,
@@ -1819,6 +1955,68 @@ data: {"id":1,"taskId":"a-random-id","type":"completion","createdAt":"","body":{
         });
 
       expect(response.status).toEqual(403);
+    });
+
+    it('redacts logs, output, paths, and file bytes', async () => {
+      const secret = 'dry-run-secret';
+      const action = createTemplateAction({
+        id: 'test:redaction-egress',
+        supportsDryRun: true,
+        async handler(ctx) {
+          ctx.logger.info(`log=${ctx.input.secret}`);
+          ctx.output('secret', ctx.input.secret);
+          await fs.writeFile(
+            `${ctx.workspacePath}/generated-${ctx.input.secret}.txt`,
+            `content=${ctx.input.secret}`,
+          );
+        },
+      });
+      const template = generateMockTemplate({
+        steps: [
+          {
+            id: 'test',
+            name: secret,
+            action: action.id,
+            input: { secret: '${{ secrets.value }}' },
+          },
+        ],
+        output: { secret: '${{ steps.test.output.secret }}' },
+      });
+      const { unwrappedRouter: router } = await createTestRouter({
+        actions: [action],
+      });
+
+      const response = await request(router)
+        .post('/v2/dry-run')
+        .set('Authorization', `Bearer ${mockCredentials.user.token()}`)
+        .send({
+          template,
+          values: {
+            requiredParameter1: 'required-value-1',
+            requiredParameter2: 'required-value-2',
+          },
+          secrets: { value: secret },
+          directoryContents: [],
+        });
+
+      expect(response.status).toBe(200);
+      expect(JSON.stringify(response.body)).not.toContain(secret);
+      expect(response.body.output).toEqual({ secret: '***' });
+      expect(response.body.log).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            body: expect.objectContaining({
+              message: expect.stringContaining('log=***'),
+            }),
+          }),
+        ]),
+      );
+      const file = response.body.directoryContents.find(
+        (item: { path: string }) => item.path === 'generated-***.txt',
+      );
+      expect(file).toBeDefined();
+      const content = Buffer.from(file.base64Content, 'base64');
+      expect(content.toString('utf8')).toBe('content=***');
     });
 
     it('should get user entity', async () => {
