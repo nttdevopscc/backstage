@@ -122,6 +122,7 @@ import {
 import { SystemSecretSource } from '../scaffolder/tasks/SystemSecretSource';
 import { TaskRedacter } from '../scaffolder/tasks/TaskRedacter';
 import { SystemSecretProvider } from '../scaffolder/tasks/TaskRunContext';
+import { collectTaskSecretValues } from '../scaffolder/tasks/taskSecrets';
 import { createDefaultFilters } from '../lib/templating/filters/createDefaultFilters';
 import {
   ActionPermissionRuleInput,
@@ -267,9 +268,16 @@ export function createRequestRedaction(options: {
   const authorization = options.request.headers?.authorization;
   if (typeof authorization === 'string') {
     redacter.add([authorization]);
-    const match = authorization.match(/^Bearer\s+(.+)$/i);
-    if (match) {
-      redacter.add([match[1]]);
+    if (authorization.slice(0, 6).toLowerCase() === 'bearer') {
+      let index = 6;
+      if (authorization[index] === ' ' || authorization[index] === '\t') {
+        while (authorization[index] === ' ' || authorization[index] === '\t') {
+          index += 1;
+        }
+        if (index < authorization.length) {
+          redacter.add([authorization.slice(index)]);
+        }
+      }
     }
   }
 
@@ -875,7 +883,9 @@ export async function createRouter(
 
         for (const task of taskList.tasks) {
           if (task.secrets) {
-            requestRedaction.redacter.addJson(task.secrets as JsonValue);
+            requestRedaction.redacter.add(
+              collectTaskSecretValues(task.secrets),
+            );
           }
         }
         const response = {
@@ -918,7 +928,7 @@ export async function createRouter(
 
         const task = await taskBroker.get(taskId);
         if (task.secrets) {
-          requestRedaction.redacter.addJson(task.secrets as JsonValue);
+          requestRedaction.redacter.add(collectTaskSecretValues(task.secrets));
         }
 
         await checkTaskPermission({
@@ -972,7 +982,7 @@ export async function createRouter(
         requestRedaction.redacter.add([(credentials as any).token]);
         const task = await taskBroker.get(taskId);
         if (task.secrets) {
-          requestRedaction.redacter.addJson(task.secrets as JsonValue);
+          requestRedaction.redacter.add(collectTaskSecretValues(task.secrets));
         }
         // Requires both read and cancel permissions
         await checkTaskPermission({
@@ -1104,7 +1114,7 @@ export async function createRouter(
         requestRedaction.redacter.add([(credentials as any).token]);
         const task = await taskBroker.get(taskId);
         if (task.secrets) {
-          requestRedaction.redacter.addJson(task.secrets as JsonValue);
+          requestRedaction.redacter.add(collectTaskSecretValues(task.secrets));
         }
 
         await checkTaskPermission({
@@ -1205,7 +1215,7 @@ export async function createRouter(
         requestRedaction.redacter.add([(credentials as any).token]);
         const task = await taskBroker.get(taskId);
         if (task.secrets) {
-          requestRedaction.redacter.addJson(task.secrets as JsonValue);
+          requestRedaction.redacter.add(collectTaskSecretValues(task.secrets));
         }
 
         await checkTaskPermission({

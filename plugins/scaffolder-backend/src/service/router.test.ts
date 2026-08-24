@@ -315,6 +315,27 @@ describe('scaffolder router', () => {
     redaction.dispose();
   });
 
+  it('does not interpret non-HTTP whitespace as a bearer separator', () => {
+    const token = 'request-bearer-secret';
+    const redaction = createRequestRedaction({
+      request: {
+        body: {},
+        headers: { authorization: `Bearer\v${token}` },
+      } as express.Request,
+      systemSecrets: {
+        subscribe: () => ({
+          secrets: new Set<string>(),
+          unsubscribe() {},
+        }),
+      },
+    });
+
+    expect(redaction.redacter.redactString(`auth failed for ${token}`)).toBe(
+      `auth failed for ${token}`,
+    );
+    redaction.dispose();
+  });
+
   it('sanitizes errors thrown by protected audit sinks', async () => {
     const secret = 'audit-sink-secret';
     const redaction = createRequestRedaction({

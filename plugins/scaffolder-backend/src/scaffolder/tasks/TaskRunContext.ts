@@ -27,6 +27,10 @@ import type { UpdateTaskCheckpointOptions } from '@backstage/plugin-scaffolder-n
 import { JsonObject, JsonValue } from '@backstage/types';
 import { TaskRedacter } from './TaskRedacter';
 import type { UpdateStepStateOptions } from './types';
+import {
+  collectCredentialSecretValues,
+  collectTaskSecretValues,
+} from './taskSecrets';
 
 export type WorkflowEnvironment = {
   parameters: JsonObject;
@@ -303,11 +307,7 @@ class RedactingTaskContext implements TaskContext {
       }
       let values: string[];
       try {
-        values = collectStrings(credentials as unknown as JsonValue, false);
-        const token = (credentials as { token?: unknown }).token;
-        if (typeof token === 'string') {
-          values.push(token);
-        }
+        values = collectCredentialSecretValues(credentials);
       } catch {
         throw new Error('Failed to inspect task initiator credentials');
       }
@@ -378,17 +378,11 @@ export class TaskRunContext {
     let taskSecrets: TaskSecrets | undefined;
     try {
       taskSecrets = this.#delegate.secrets;
-      const taskSecretValues = Object.values(taskSecrets ?? {});
+      const taskSecretValues = collectTaskSecretValues(taskSecrets, {
+        strictCredentials: true,
+      });
       this.redacter.add(taskSecretValues);
       this.#queuePersistence(taskSecretValues);
-
-      const serializedCredentials = taskSecrets?.__initiatorCredentials;
-      if (serializedCredentials) {
-        const credentials = JSON.parse(serializedCredentials) as JsonValue;
-        const credentialValues = collectStrings(credentials, false);
-        this.redacter.add(credentialValues);
-        this.#queuePersistence(credentialValues);
-      }
     } catch {
       this.#failInitialization();
     }

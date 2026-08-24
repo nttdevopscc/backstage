@@ -25,6 +25,32 @@ import { getPackages } from '@manypkg/get-packages';
 
 type SecretListener = (secrets: ReadonlySet<string>) => void;
 
+const schemaCache = new Map<string, Promise<ConfigSchema>>();
+
+function loadSchema(options: {
+  dir: string;
+  logger: LoggerService;
+}): Promise<ConfigSchema> {
+  const cached = schemaCache.get(options.dir);
+  if (cached) {
+    return cached;
+  }
+
+  const promise = getPackages(options.dir).then(({ packages }) =>
+    loadConfigSchema({
+      dependencies: packages.map(p => p.packageJson.name),
+      onSchemaError: error => options.logger.warn(error.message),
+    }),
+  );
+  schemaCache.set(options.dir, promise);
+  promise.catch(() => {
+    if (schemaCache.get(options.dir) === promise) {
+      schemaCache.delete(options.dir);
+    }
+  });
+  return promise;
+}
+
 /** Holds only the current service configuration secrets, never task values. */
 export class SystemSecretSource {
   readonly #config: Config;
@@ -39,14 +65,12 @@ export class SystemSecretSource {
     dir?: string;
     schema?: ConfigSchema;
   }): Promise<SystemSecretSource> {
-    let schema = options.schema;
-    if (!schema) {
-      const { packages } = await getPackages(options.dir ?? process.cwd());
-      schema = await loadConfigSchema({
-        dependencies: packages.map(p => p.packageJson.name),
-        onSchemaError: error => options.logger.warn(error.message),
-      });
-    }
+    const schema =
+      options.schema ??
+      (await loadSchema({
+        dir: options.dir ?? process.cwd(),
+        logger: options.logger,
+      }));
     return new SystemSecretSource({ config: options.config, schema });
   }
 

@@ -74,17 +74,34 @@ describe('DatabaseTaskStore', () => {
       const { store } = await createStore(eventsService);
       const { taskId } = await store.createTask({
         spec: {
+          apiVersion: 'scaffolder.backstage.io/v1beta3',
           parameters: { duplicated: 'task-secret' },
+          user: { ref: 'user:default/mock' },
         } as unknown as TaskSpec,
         secrets: {
           task: 'task-secret',
-          __initiatorCredentials: JSON.stringify({ token: 'credential-token' }),
+          __initiatorCredentials: JSON.stringify({
+            version: 'v1',
+            principal: {
+              type: 'user',
+              userEntityRef: 'user:default/mock',
+            },
+            token: 'credential-token',
+          }),
         },
       });
 
-      expect(await store.getTaskRedactions({ taskId })).toEqual(
+      const redactions = await store.getTaskRedactions({ taskId });
+      expect(redactions).toEqual(
         expect.arrayContaining(['task-secret', 'credential-token']),
       );
+      expect(redactions).not.toEqual(
+        expect.arrayContaining(['v1', 'user', 'user:default/mock']),
+      );
+      expect((await store.getTask(taskId)).spec).toMatchObject({
+        apiVersion: 'scaffolder.backstage.io/v1beta3',
+        user: { ref: 'user:default/mock' },
+      });
       expect(
         JSON.stringify((eventsService.publish as jest.Mock).mock.calls),
       ).not.toContain('task-secret');

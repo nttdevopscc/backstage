@@ -14,9 +14,20 @@
  * limitations under the License.
  */
 
+import type { LoggerService } from '@backstage/backend-plugin-api';
 import { Config, ConfigReader } from '@backstage/config';
 import { loadConfigSchema } from '@backstage/config-loader';
+import { getPackages } from '@manypkg/get-packages';
 import { SystemSecretSource } from './SystemSecretSource';
+
+jest.mock('@manypkg/get-packages', () => ({ getPackages: jest.fn() }));
+jest.mock('@backstage/config-loader', () => {
+  const actual = jest.requireActual('@backstage/config-loader');
+  return {
+    ...actual,
+    loadConfigSchema: jest.fn(actual.loadConfigSchema),
+  };
+});
 
 async function createFixture(initialSecret: string) {
   let current = new ConfigReader({ secret: initialSecret });
@@ -58,6 +69,27 @@ async function createFixture(initialSecret: string) {
 }
 
 describe('SystemSecretSource', () => {
+  it('reuses immutable schema discovery across secret sources', async () => {
+    jest.mocked(getPackages).mockResolvedValue({
+      packages: [],
+    } as unknown as Awaited<ReturnType<typeof getPackages>>);
+    jest.mocked(getPackages).mockClear();
+    jest.mocked(loadConfigSchema).mockClear();
+    const options = {
+      config: new ConfigReader({}),
+      logger: { warn() {} } as unknown as LoggerService,
+      dir: '/same-directory',
+    };
+
+    const first = await SystemSecretSource.create(options);
+    const second = await SystemSecretSource.create(options);
+
+    expect(getPackages).toHaveBeenCalledTimes(1);
+    expect(loadConfigSchema).toHaveBeenCalledTimes(1);
+    first.close();
+    second.close();
+  });
+
   it('returns an initial schema-classified snapshot', async () => {
     const fixture = await createFixture('initial-secret');
     const source = new SystemSecretSource(fixture);

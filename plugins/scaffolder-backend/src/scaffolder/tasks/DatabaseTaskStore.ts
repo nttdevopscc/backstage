@@ -54,6 +54,7 @@ import {
 import { TaskFilters } from '@backstage/plugin-scaffolder-node';
 import { compact } from 'lodash';
 import { TaskRedacter } from './TaskRedacter';
+import { collectTaskSecretValues } from './taskSecrets';
 
 const migrationsDir = resolvePackagePath(
   '@backstage/plugin-scaffolder-backend',
@@ -84,38 +85,6 @@ type RawDbTaskRedactionsRow = {
   task_id: string;
   values: string;
 };
-
-function collectTaskSecretValues(secrets: TaskSecrets | undefined): string[] {
-  const values: string[] = [];
-  const visit = (value: JsonValue): void => {
-    if (typeof value === 'string') {
-      values.push(value);
-    } else if (Array.isArray(value)) {
-      value.forEach(visit);
-    } else if (value && typeof value === 'object') {
-      Object.values(value).forEach(child => {
-        if (child !== undefined) {
-          visit(child);
-        }
-      });
-    }
-  };
-  visit((secrets ?? {}) as JsonValue);
-  const serializedCredentials = secrets?.__initiatorCredentials;
-  if (serializedCredentials) {
-    try {
-      visit(JSON.parse(serializedCredentials) as JsonValue);
-    } catch {
-      // The serialized value itself is still retained above. Task execution
-      // will fail safely if it cannot parse the credential envelope.
-    }
-  }
-  return Array.from(
-    new Set(
-      values.map(value => value.trim()).filter(value => value.length > 1),
-    ),
-  );
-}
 
 function projectTaskSpec(spec: TaskSpec, secrets: TaskSecrets | undefined) {
   const redacter = new TaskRedacter();

@@ -234,10 +234,10 @@ spec:
 
 You may want to mark things as secret and make sure that these values are protected and not available through REST endpoints. You can do this by using the built in `ui:field: Secret`.
 
-The Scaffolder uses a task-scoped redacter throughout each task attempt. It
+The Scaffolder uses a task-scoped redactor throughout each task attempt. It
 includes task secrets, configuration values marked as secret, default
 environment secrets, and sensitive values discovered while rendering the
-template. Retries and recovered tasks create a fresh redacter that combines
+template. Retries and recovered tasks create a fresh redactor that combines
 the latest system values with sensitive values retained for that task.
 
 Sensitive redaction values are stored with the task record so that later

@@ -60,6 +60,7 @@ import {
 } from './types';
 import { PermissionCriteria } from '@backstage/plugin-permission-common';
 import { TaskRedacter } from './TaskRedacter';
+import { collectTaskSecretValues } from './taskSecrets';
 
 function projectTask(
   task: SerializedTask,
@@ -67,7 +68,7 @@ function projectTask(
 ): SerializedTask {
   const { secrets: _secrets, state: _state, ...projected } = task;
   if (task.secrets) {
-    redacter.addJson(task.secrets as JsonValue);
+    redacter.add(collectTaskSecretValues(task.secrets));
   }
   return {
     ...projected,
@@ -421,7 +422,7 @@ export class StorageTaskBroker implements TaskBroker {
   ): Promise<TaskRedacter> {
     const redacter = new TaskRedacter();
     if (task.secrets) {
-      redacter.addJson(task.secrets as JsonValue);
+      redacter.add(collectTaskSecretValues(task.secrets));
     }
     if (this.storage.getTaskRedactions) {
       try {
@@ -564,7 +565,7 @@ export class StorageTaskBroker implements TaskBroker {
           }
         }
         if (task.secrets) {
-          redacter.addJson(task.secrets as JsonValue);
+          redacter.add(collectTaskSecretValues(task.secrets));
         }
         const isTaskRecoverable =
           task.spec.EXPERIMENTAL_recovery?.EXPERIMENTAL_strategy ===

@@ -50,7 +50,8 @@ function createTask() {
       task: 'task-secret',
       backstageToken: 'backstage-token',
       __initiatorCredentials: JSON.stringify({
-        principal: { type: 'service', subject: 'credential-secret' },
+        principal: { type: 'service', subject: 'credential-subject' },
+        token: 'credential-token',
       }),
     },
     createdBy: 'user:default/guest',
@@ -66,7 +67,7 @@ function createTask() {
     getTaskState: jest.fn(async () => undefined),
     getWorkspaceName: jest.fn(async () => 'task-a'),
     getInitiatorCredentials: jest.fn(async () => ({
-      principal: { type: 'service', subject: 'credential-secret' },
+      principal: { type: 'service', subject: 'credential-subject' },
     })),
     getTaskRedactions: jest.fn(async () => ['persisted-secret']),
     appendTaskRedactions,
@@ -86,7 +87,7 @@ function createTask() {
 }
 
 describe('TaskRunContext', () => {
-  it('starts with the union of system, environment, task, credential, and persisted values', async () => {
+  it('starts with the union of system, environment, task, credential token, and persisted values', async () => {
     const system = createSystemSecrets(['system-secret']);
     const fixture = createTask();
 
@@ -103,16 +104,16 @@ describe('TaskRunContext', () => {
 
     expect(
       context.redacter.redactString(
-        'system-secret environment-secret task-secret backstage-token credential-secret persisted-secret',
+        'system-secret environment-secret task-secret backstage-token credential-subject credential-token persisted-secret',
       ),
-    ).toBe('*** *** *** *** *** ***');
+    ).toBe('*** *** *** *** credential-subject *** ***');
     await context.flushRedactions({ requirePersistence: true });
     expect(fixture.appendTaskRedactions).toHaveBeenCalledWith(
       expect.arrayContaining([
         'system-secret',
         'environment-secret',
         'task-secret',
-        'credential-secret',
+        'credential-token',
       ]),
     );
   });
@@ -320,7 +321,11 @@ describe('TaskRunContext', () => {
     const system = createSystemSecrets([]);
     const fixture = createTask();
     const credentials = {
-      principal: { type: 'service', subject: 'dynamic-subject-secret' },
+      version: 'v1',
+      principal: {
+        type: 'user',
+        userEntityRef: 'user:default/mock',
+      },
     };
     Object.defineProperty(credentials, 'token', {
       enumerable: false,
@@ -338,9 +343,13 @@ describe('TaskRunContext', () => {
     });
 
     await context.task.getInitiatorCredentials();
-    await context.task.emitLog('dynamic-subject-secret dynamic-token-secret');
+    await context.task.emitLog(
+      'v1 user user:default/mock dynamic-token-secret',
+    );
 
-    expect(fixture.emitLog).toHaveBeenCalledWith('*** ***');
+    expect(fixture.emitLog).toHaveBeenCalledWith(
+      'v1 user user:default/mock ***',
+    );
   });
 
   it('persists registered values before resumable raw state', async () => {
