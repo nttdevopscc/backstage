@@ -10,6 +10,8 @@ Custom task brokers must return public task and event projections with task-loca
 
 Redaction history is secret-bearing data and follows the lifetime of its task record. Operators should protect the Scaffolder task database with encryption at rest and an appropriate task retention policy.
 
+Redaction sets are bounded to protect the service from excessive matching work. Tasks that exceed the bound fail closed by broadly redacting later outward projections, and retain that fail-closed state across recovery. Direct `DatabaseTaskStore` integrations that publish task events must supply a live system secret source; task events are suppressed when that source is unavailable.
+
 Tasks created before the redaction-history migration do not have a trustworthy historical union. Their public parameters and event bodies are over-redacted, and resumable recovery fails closed instead of reading raw state without the matching redaction history.
 
 The `scaffolder.task` event payload no longer includes recovery `state`. Its task `spec` is retained for compatibility but is redacted before publication. Event consumers that need recovery details must fetch the authorized task API instead.

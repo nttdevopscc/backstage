@@ -25,7 +25,7 @@ import type {
 } from '@backstage/plugin-scaffolder-node';
 import type { UpdateTaskCheckpointOptions } from '@backstage/plugin-scaffolder-node/alpha';
 import { JsonObject, JsonValue } from '@backstage/types';
-import { TaskRedacter } from './TaskRedacter';
+import { TASK_REDACTION_OVERFLOW, TaskRedacter } from './TaskRedacter';
 import type { UpdateStepStateOptions } from './types';
 import {
   collectCredentialSecretValues,
@@ -222,16 +222,17 @@ class RedactingTaskContext implements TaskContext {
   }
 
   async emitLog(message: string, logMetadata?: JsonObject): Promise<void> {
-    const redactedMessage = this.context.redacter.redactString(message);
     if (logMetadata) {
       await this.#call(() =>
         this.delegate.emitLog(
-          redactedMessage,
+          this.context.redacter.redactString(message),
           this.context.redacter.redactJson(logMetadata) as JsonObject,
         ),
       );
     } else {
-      await this.#call(() => this.delegate.emitLog(redactedMessage));
+      await this.#call(() =>
+        this.delegate.emitLog(this.context.redacter.redactString(message)),
+      );
     }
   }
 
@@ -511,6 +512,11 @@ export class TaskRunContext {
   }
 
   #queuePersistence(values: Iterable<string>): void {
+    if (this.redacter.redactsAll) {
+      this.#pendingValues.clear();
+      this.#pendingValues.add(TASK_REDACTION_OVERFLOW);
+      return;
+    }
     for (const value of normalize(values)) {
       this.#pendingValues.add(value);
     }

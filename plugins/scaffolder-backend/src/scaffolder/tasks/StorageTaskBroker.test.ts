@@ -227,6 +227,36 @@ describe('StorageTaskBroker', () => {
     await claimed.complete('completed');
   });
 
+  it('includes current system secrets in public task projections', async () => {
+    const secret = 'current-system-secret';
+    const isolatedStorage = await createStore();
+    const broker = new StorageTaskBroker(
+      isolatedStorage,
+      logger,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        subscribe: () => ({
+          secrets: new Set([secret]),
+          unsubscribe() {},
+        }),
+      },
+    );
+    const { taskId } = await broker.dispatch({
+      spec: {
+        steps: [],
+        parameters: { duplicatedSecret: secret },
+      } as unknown as TaskSpec,
+    });
+
+    expect(JSON.stringify(await broker.get(taskId))).not.toContain(secret);
+
+    const task = await broker.claim();
+    await task.complete('completed');
+  });
+
   it('should complete a task', async () => {
     const broker = new StorageTaskBroker(storage, logger);
     const dispatchResult = await broker.dispatch(emptyTaskSpec);
@@ -349,6 +379,49 @@ describe('StorageTaskBroker', () => {
         }),
       ]),
     );
+  });
+
+  it('refreshes redactions learned after an event stream opens', async () => {
+    const secret = 'late-derived-secret';
+    const isolatedStorage = await createStore();
+    const broker = new StorageTaskBroker(isolatedStorage, logger);
+    const { taskId } = await broker.dispatch(emptyTaskSpec);
+    const getTaskRedactions =
+      isolatedStorage.getTaskRedactions.bind(isolatedStorage);
+    let markHistoryLoaded: (() => void) | undefined;
+    const historyLoaded = new Promise<void>(resolve => {
+      markHistoryLoaded = resolve;
+    });
+    const history = jest
+      .spyOn(isolatedStorage, 'getTaskRedactions')
+      .mockImplementation(async options => {
+        const values = await getTaskRedactions(options);
+        markHistoryLoaded?.();
+        return values;
+      });
+
+    const eventPromise = new Promise<SerializedTaskEvent>(resolve => {
+      const subscription = broker.event$({ taskId }).subscribe(({ events }) => {
+        const event = events.find(candidate => candidate.type === 'log');
+        if (event) {
+          subscription.unsubscribe();
+          resolve(event);
+        }
+      });
+    });
+    await historyLoaded;
+    await isolatedStorage.appendTaskRedactions({ taskId, values: [secret] });
+    await isolatedStorage.emitLogEvent({
+      taskId,
+      body: { message: `unsafe live event ${secret}` },
+    });
+
+    const event = await eventPromise;
+    history.mockRestore();
+    const task = await broker.claim();
+    await task.complete('completed');
+
+    expect(event.body.message).toBe('unsafe live event ***');
   });
 
   it('does not keep normal task event streams recoverable when global recovery is enabled', async () => {

@@ -17,6 +17,7 @@
 import { mockServices } from '@backstage/backend-test-utils';
 import { TaskContext } from '@backstage/plugin-scaffolder-node';
 import { SystemSecretProvider, TaskRunContext } from './TaskRunContext';
+import { TASK_REDACTION_OVERFLOW } from './TaskRedacter';
 
 function createSystemSecrets(initial: string[]) {
   let listener: ((values: ReadonlySet<string>) => void) | undefined;
@@ -147,6 +148,37 @@ describe('TaskRunContext', () => {
         'old-system rotated-system initial-environment rotated-environment',
       ),
     ).toBe('*** *** *** ***');
+  });
+
+  it('redacts task events after an in-flight environment refresh completes', async () => {
+    const system = createSystemSecrets([]);
+    const fixture = createTask();
+    let finishRefresh: (() => void) | undefined;
+    const refreshReady = new Promise<void>(resolve => {
+      finishRefresh = resolve;
+    });
+    const context = await TaskRunContext.create({
+      task: fixture.task,
+      logger: mockServices.logger.mock(),
+      systemSecrets: system.source,
+      environment: { parameters: {} },
+      loadEnvironment: async () => {
+        await refreshReady;
+        return {
+          parameters: {},
+          secrets: { rotated: 'rotated-environment-secret' },
+        };
+      },
+    });
+
+    system.update('rotated-system-secret');
+    const emission = context.task.emitLog('rotated-environment-secret');
+    expect(fixture.emitLog).not.toHaveBeenCalled();
+
+    finishRefresh?.();
+    await emission;
+
+    expect(fixture.emitLog).toHaveBeenCalledWith('***');
   });
 
   it('fails subsequent egress safely when an environment refresh fails', async () => {
@@ -378,6 +410,33 @@ describe('TaskRunContext', () => {
     expect(
       fixture.appendTaskRedactions.mock.invocationCallOrder[0],
     ).toBeLessThan(fixture.updateCheckpoint.mock.invocationCallOrder[0]);
+  });
+
+  it('persists bounded fail-closed state after too many values are learned', async () => {
+    const system = createSystemSecrets([]);
+    const fixture = createTask();
+    const context = await TaskRunContext.create({
+      task: fixture.task,
+      logger: mockServices.logger.mock(),
+      systemSecrets: system.source,
+      environment: { parameters: {} },
+      loadEnvironment: async () => ({ parameters: {} }),
+    });
+    await context.flushRedactions({ requirePersistence: true });
+    fixture.appendTaskRedactions.mockClear();
+
+    context.addSensitiveValues(
+      Array.from({ length: 129 }, (_, index) => `generated-${index}`),
+    );
+    await context.task.updateCheckpoint?.({
+      key: 'checkpoint',
+      status: 'success',
+      value: { safe: true },
+    });
+
+    expect(fixture.appendTaskRedactions).toHaveBeenCalledWith([
+      TASK_REDACTION_OVERFLOW,
+    ]);
   });
 
   it('serializes concurrent flushes before either raw state write', async () => {

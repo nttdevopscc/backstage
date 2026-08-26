@@ -18,6 +18,92 @@ import { JsonObject, JsonValue } from '@backstage/types';
 
 type Match = { start: number; end: number };
 
+export const TASK_REDACTION_OVERFLOW = '\0scaffolder-redaction-overflow\0';
+
+const DEFAULT_MAX_VALUES = 128;
+const DEFAULT_MAX_TOTAL_LENGTH = 16 * 1024;
+
+type MatcherNode = {
+  transitions: Map<number, number>;
+  failure: number;
+  outputLength: number;
+};
+
+class MultiPatternMatcher {
+  readonly #nodes: MatcherNode[] = [
+    { transitions: new Map(), failure: 0, outputLength: 0 },
+  ];
+
+  constructor(patterns: Iterable<ArrayLike<number>>) {
+    for (const pattern of patterns) {
+      let state = 0;
+      for (let index = 0; index < pattern.length; index += 1) {
+        const symbol = pattern[index];
+        let next = this.#nodes[state].transitions.get(symbol);
+        if (next === undefined) {
+          next = this.#nodes.length;
+          this.#nodes[state].transitions.set(symbol, next);
+          this.#nodes.push({
+            transitions: new Map(),
+            failure: 0,
+            outputLength: 0,
+          });
+        }
+        state = next;
+      }
+      this.#nodes[state].outputLength = Math.max(
+        this.#nodes[state].outputLength,
+        pattern.length,
+      );
+    }
+
+    const queue = Array.from(this.#nodes[0].transitions.values());
+    for (let cursor = 0; cursor < queue.length; cursor += 1) {
+      const state = queue[cursor];
+      for (const [symbol, next] of this.#nodes[state].transitions) {
+        queue.push(next);
+        let fallback = this.#nodes[state].failure;
+        while (
+          fallback !== 0 &&
+          !this.#nodes[fallback].transitions.has(symbol)
+        ) {
+          fallback = this.#nodes[fallback].failure;
+        }
+        this.#nodes[next].failure =
+          this.#nodes[fallback].transitions.get(symbol) ?? 0;
+        this.#nodes[next].outputLength = Math.max(
+          this.#nodes[next].outputLength,
+          this.#nodes[this.#nodes[next].failure].outputLength,
+        );
+      }
+    }
+  }
+
+  findMatches(length: number, symbolAt: (index: number) => number): Match[] {
+    const matches: Match[] = [];
+    let state = 0;
+    for (let index = 0; index < length; index += 1) {
+      const symbol = symbolAt(index);
+      while (state !== 0 && !this.#nodes[state].transitions.has(symbol)) {
+        state = this.#nodes[state].failure;
+      }
+      state = this.#nodes[state].transitions.get(symbol) ?? 0;
+
+      const outputLength = this.#nodes[state].outputLength;
+      if (outputLength === 0) {
+        continue;
+      }
+
+      let start = index + 1 - outputLength;
+      while (matches.length > 0 && start <= matches.at(-1)!.end) {
+        start = Math.min(start, matches.pop()!.start);
+      }
+      matches.push({ start, end: index + 1 });
+    }
+    return matches;
+  }
+}
+
 function thrownValueType(value: unknown): string {
   return value === null ? 'null' : typeof value;
 }
@@ -30,11 +116,46 @@ function thrownValueType(value: unknown): string {
  */
 export class TaskRedacter {
   readonly #values = new Set<string>();
-  #sortedValues: string[] = [];
+  readonly #maxValues: number;
+  readonly #maxTotalLength: number;
+  #totalLength = 0;
+  #redactAll = false;
+  #stringMatcher?: MultiPatternMatcher;
+  #bufferMatcher?: MultiPatternMatcher;
+
+  constructor(options?: { maxValues?: number; maxTotalLength?: number }) {
+    this.#maxValues = options?.maxValues ?? DEFAULT_MAX_VALUES;
+    this.#maxTotalLength = options?.maxTotalLength ?? DEFAULT_MAX_TOTAL_LENGTH;
+  }
+
+  get redactsAll(): boolean {
+    return this.#redactAll;
+  }
+
+  get valuesForPersistence(): string[] {
+    return this.#redactAll
+      ? [TASK_REDACTION_OVERFLOW]
+      : Array.from(this.#values);
+  }
+
+  #activateRedactAll(): void {
+    this.#values.clear();
+    this.#totalLength = 0;
+    this.#redactAll = true;
+    this.#stringMatcher = undefined;
+    this.#bufferMatcher = undefined;
+  }
 
   add(values: Iterable<string>): void {
-    let changed = false;
+    if (this.#redactAll) {
+      return;
+    }
+
     for (const valueToTrim of values) {
+      if (valueToTrim === TASK_REDACTION_OVERFLOW) {
+        this.#activateRedactAll();
+        return;
+      }
       if (typeof valueToTrim !== 'string') {
         continue;
       }
@@ -44,73 +165,71 @@ export class TaskRedacter {
         continue;
       }
 
-      this.#values.add(value);
-      changed = true;
-    }
+      const valueLength = Buffer.byteLength(value, 'utf8');
+      if (
+        this.#values.size + 1 > this.#maxValues ||
+        this.#totalLength + valueLength > this.#maxTotalLength
+      ) {
+        this.#activateRedactAll();
+        return;
+      }
 
-    if (changed) {
-      this.#sortedValues = Array.from(this.#values).sort(
-        (a, b) => b.length - a.length,
-      );
+      this.#values.add(value);
+      this.#totalLength += valueLength;
+      this.#stringMatcher = undefined;
+      this.#bufferMatcher = undefined;
     }
   }
 
   addJson(value: JsonValue): void {
-    const values: string[] = [];
-
-    const visit = (item: JsonValue): void => {
+    function* visit(item: JsonValue): Generator<string> {
       if (typeof item === 'string') {
-        values.push(item);
+        yield item;
       } else if (Array.isArray(item)) {
         for (const child of item) {
-          visit(child);
+          yield* visit(child);
         }
       } else if (item && typeof item === 'object') {
         for (const [key, child] of Object.entries(item)) {
-          values.push(key);
+          yield key;
           if (child !== undefined) {
-            visit(child);
+            yield* visit(child);
           }
         }
       }
-    };
+    }
 
-    visit(value);
-    this.add(values);
+    this.add(visit(value));
   }
 
   redactString(value: string): string {
-    if (this.#sortedValues.length === 0) {
+    if (this.#redactAll) {
+      return value.length > 1 ? '***' : value;
+    }
+    if (this.#values.size === 0) {
       return value;
     }
 
-    const matches: Match[] = [];
-    for (const sensitiveValue of this.#sortedValues) {
-      let start = value.indexOf(sensitiveValue);
-      while (start !== -1) {
-        matches.push({ start, end: start + sensitiveValue.length });
-        start = value.indexOf(sensitiveValue, start + 1);
-      }
-    }
+    this.#stringMatcher ??= new MultiPatternMatcher(
+      Array.from(this.#values, sensitiveValue => {
+        const pattern = new Uint16Array(sensitiveValue.length);
+        for (let index = 0; index < sensitiveValue.length; index += 1) {
+          pattern[index] = sensitiveValue.charCodeAt(index);
+        }
+        return pattern;
+      }),
+    );
+    const matches = this.#stringMatcher.findMatches(value.length, index =>
+      value.charCodeAt(index),
+    );
 
     if (matches.length === 0) {
       return value;
     }
 
-    matches.sort((a, b) => a.start - b.start || b.end - a.end);
-    const merged: Match[] = [];
-    for (const match of matches) {
-      const previous = merged.at(-1);
-      if (previous && match.start <= previous.end) {
-        previous.end = Math.max(previous.end, match.end);
-      } else {
-        merged.push({ ...match });
-      }
-    }
-
     let result = '';
     let cursor = 0;
-    for (const match of merged) {
+    for (const match of matches) {
       result += `${value.slice(cursor, match.start)}***`;
       cursor = match.end;
     }
@@ -142,34 +261,29 @@ export class TaskRedacter {
   }
 
   redactBuffer(value: Buffer): Buffer {
-    const matches: Match[] = [];
-    for (const sensitiveValue of this.#sortedValues) {
-      const needle = Buffer.from(sensitiveValue, 'utf8');
-      let start = value.indexOf(needle);
-      while (start !== -1) {
-        matches.push({ start, end: start + needle.length });
-        start = value.indexOf(needle, start + 1);
-      }
+    if (this.#redactAll) {
+      return value.length > 1 ? Buffer.from('***') : Buffer.from(value);
+    }
+    if (this.#values.size === 0) {
+      return Buffer.from(value);
     }
 
+    this.#bufferMatcher ??= new MultiPatternMatcher(
+      Array.from(this.#values, sensitiveValue =>
+        Buffer.from(sensitiveValue, 'utf8'),
+      ),
+    );
+    const matches = this.#bufferMatcher.findMatches(
+      value.length,
+      index => value[index],
+    );
     if (matches.length === 0) {
       return Buffer.from(value);
     }
 
-    matches.sort((a, b) => a.start - b.start || b.end - a.end);
-    const merged: Match[] = [];
-    for (const match of matches) {
-      const previous = merged.at(-1);
-      if (previous && match.start <= previous.end) {
-        previous.end = Math.max(previous.end, match.end);
-      } else {
-        merged.push({ ...match });
-      }
-    }
-
     const chunks: Buffer[] = [];
     let cursor = 0;
-    for (const match of merged) {
+    for (const match of matches) {
       chunks.push(value.subarray(cursor, match.start), Buffer.from('***'));
       cursor = match.end;
     }

@@ -24,10 +24,12 @@ import { EventsService } from '@backstage/plugin-events-node';
 import { PermissionCriteria } from '@backstage/plugin-permission-common';
 import { TaskFilters } from '@backstage/plugin-scaffolder-node';
 import { TaskState } from './types';
+import { TASK_REDACTION_OVERFLOW } from './TaskRedacter';
 
 const createStore = async (
   events?: EventsService,
   recoverTasksEnabled?: boolean,
+  systemSecrets?: Set<string> | false,
 ) => {
   const manager = DatabaseManager.fromConfig(
     new ConfigReader({
@@ -46,6 +48,15 @@ const createStore = async (
     database: manager,
     events,
     recoverTasksEnabled,
+    systemSecrets:
+      events && systemSecrets !== false
+        ? {
+            subscribe: () => ({
+              secrets: systemSecrets ?? new Set(),
+              unsubscribe() {},
+            }),
+          }
+        : undefined,
   });
   return { store, manager };
 };
@@ -107,6 +118,59 @@ describe('DatabaseTaskStore', () => {
       ).not.toContain('task-secret');
     });
 
+    it('redacts current system secrets from task event projections', async () => {
+      const { store } = await createStore(
+        eventsService,
+        undefined,
+        new Set(['current-system-secret']),
+      );
+
+      await store.createTask({
+        spec: {
+          apiVersion: 'scaffolder.backstage.io/v1beta3',
+          parameters: { value: 'current-system-secret' },
+        } as unknown as TaskSpec,
+      });
+
+      expect(
+        JSON.stringify((eventsService.publish as jest.Mock).mock.calls),
+      ).not.toContain('current-system-secret');
+    });
+
+    it('suppresses task events when the system secret source is unavailable', async () => {
+      const { store } = await createStore(eventsService, undefined, false);
+
+      await store.createTask({ spec: {} as TaskSpec });
+
+      expect(eventsService.publish).not.toHaveBeenCalled();
+    });
+
+    it('redacts persisted and system values from later task events', async () => {
+      const { store } = await createStore(
+        eventsService,
+        undefined,
+        new Set(['current-system-secret']),
+      );
+      const { taskId } = await store.createTask({
+        spec: {} as TaskSpec,
+        secrets: { token: 'persisted-task-secret' },
+      });
+      await store.claimTask();
+
+      await store.cancelTask({
+        taskId,
+        body: {
+          message: 'persisted-task-secret followed by current-system-secret',
+        },
+      });
+
+      const published = JSON.stringify(
+        (eventsService.publish as jest.Mock).mock.calls,
+      );
+      expect(published).not.toContain('persisted-task-secret');
+      expect(published).not.toContain('current-system-secret');
+    });
+
     it('appends values idempotently without exposing them through task projections', async () => {
       const { store } = await createStore(eventsService);
       const { taskId } = await store.createTask({
@@ -143,6 +207,30 @@ describe('DatabaseTaskStore', () => {
       expect(
         JSON.stringify((eventsService.publish as jest.Mock).mock.calls),
       ).not.toContain('derived-secret');
+    });
+
+    it('bounds persisted redaction history and fails closed on overflow', async () => {
+      const { store } = await createStore(eventsService);
+      const secrets = Object.fromEntries(
+        Array.from({ length: 129 }, (_, index) => [
+          `secret-${index}`,
+          `sensitive-value-${index}`,
+        ]),
+      );
+
+      const { taskId } = await store.createTask({
+        spec: {
+          parameters: { visible: 'otherwise-public' },
+        } as unknown as TaskSpec,
+        secrets,
+      });
+
+      expect(await store.getTaskRedactions({ taskId })).toEqual([
+        TASK_REDACTION_OVERFLOW,
+      ]);
+      expect(
+        JSON.stringify((eventsService.publish as jest.Mock).mock.calls),
+      ).not.toContain('otherwise-public');
     });
 
     it('retains values through completion, retry, and a new claim', async () => {

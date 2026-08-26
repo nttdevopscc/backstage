@@ -290,10 +290,46 @@ describe('scaffolder router', () => {
     });
 
     expect(JSON.stringify(redaction.request.body)).not.toContain(secret);
+    expect(redaction.request.body.secrets).toEqual({});
     redaction.dispose();
   });
 
-  it('registers authorization credentials before protecting audit requests', () => {
+  it('fails closed when request secret limits are exceeded', () => {
+    const redaction = createRequestRedaction({
+      request: {
+        body: {
+          secrets: Object.fromEntries(
+            Array.from({ length: 129 }, (_, index) => [
+              `secret-${index}`,
+              `sensitive-value-${index}`,
+            ]),
+          ),
+          diagnostic: 'otherwise public',
+        },
+        headers: {},
+      } as express.Request,
+      systemSecrets: {
+        subscribe: () => ({
+          secrets: new Set<string>(),
+          unsubscribe() {},
+        }),
+      },
+      secrets: Object.fromEntries(
+        Array.from({ length: 129 }, (_, index) => [
+          `secret-${index}`,
+          `sensitive-value-${index}`,
+        ]),
+      ),
+    });
+
+    expect(redaction.redacter.redactString('otherwise public')).toBe('***');
+    expect(JSON.stringify(redaction.request.body)).not.toContain(
+      'sensitive-value',
+    );
+    redaction.dispose();
+  });
+
+  it('registers authorization credentials while preserving auditor authentication', () => {
     const token = 'request-bearer-secret';
     const redaction = createRequestRedaction({
       request: {
@@ -308,7 +344,7 @@ describe('scaffolder router', () => {
       },
     });
 
-    expect(JSON.stringify(redaction.request.headers)).not.toContain(token);
+    expect(redaction.request.headers.authorization).toBe(`Bearer ${token}`);
     expect(redaction.redacter.redactString(`auth failed for ${token}`)).toBe(
       'auth failed for ***',
     );
@@ -830,6 +866,47 @@ describe('scaffolder router', () => {
           expect.objectContaining({
             property: 'secrets',
             message: 'secrets.NPM_TOKEN is required',
+          }),
+        ]),
+      );
+    });
+
+    it('redacts secret keys from validation errors', async () => {
+      const secret = 'sensitive-secret-name';
+      const templateWithSecrets = generateMockTemplate({
+        secrets: {
+          schema: {
+            type: 'object',
+            additionalProperties: false,
+          },
+        },
+      });
+
+      const { router } = await createTestRouter({
+        entities: [templateWithSecrets, mockUser],
+      });
+
+      const response = await request(router)
+        .post('/v2/tasks')
+        .send({
+          templateRef: stringifyEntityRef({
+            kind: 'template',
+            name: 'create-react-app-template',
+          }),
+          values: {
+            requiredParameter1: 'required-value-1',
+            requiredParameter2: 'required-value-2',
+          },
+          secrets: { [secret]: 'secret-value' },
+        });
+
+      expect(response.status).toEqual(400);
+      expect(JSON.stringify(response.body)).not.toContain(secret);
+      expect(response.body.errors).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            message: expect.stringContaining('***'),
+            argument: '***',
           }),
         ]),
       );
@@ -2189,6 +2266,43 @@ data: {"id":1,"taskId":"a-random-id","type":"completion","createdAt":"","body":{
         context,
         resource: 'resource',
       });
+    });
+
+    it('redacts provider tokens from results and errors', async () => {
+      const secret = 'autocomplete-provider-token';
+      const handleAutocompleteRequest = jest
+        .fn()
+        .mockResolvedValueOnce({
+          results: [{ id: secret, title: `result=${secret}` }],
+        })
+        .mockRejectedValueOnce(new Error(`provider failed with ${secret}`));
+      const { unwrappedRouter } = await createTestRouter({
+        autocompleteHandlers: {
+          'test-provider': handleAutocompleteRequest,
+        },
+      });
+
+      const success = await request(unwrappedRouter)
+        .post('/v2/autocomplete/test-provider/resource')
+        .send({ token: secret, context: {} });
+      const failure = await request(unwrappedRouter)
+        .post('/v2/autocomplete/test-provider/resource')
+        .send({ token: secret, context: {} });
+
+      expect(success.status).toEqual(200);
+      expect(JSON.stringify(success.body)).not.toContain(secret);
+      expect(success.body).toEqual({
+        results: [{ id: '***', title: 'result=***' }],
+      });
+      expect(failure.status).toEqual(500);
+      expect(JSON.stringify(failure.body)).not.toContain(secret);
+      expect(failure.body).toEqual(
+        expect.objectContaining({
+          error: expect.objectContaining({
+            message: 'provider failed with ***',
+          }),
+        }),
+      );
     });
   });
 });

@@ -213,8 +213,16 @@ export class TaskWorker {
 
   async stop() {
     this.stopWorkers = true;
-    await this.taskQueue.onIdle();
-    this.options.disposeSystemSecrets?.();
+    const dispose = this.taskQueue.onIdle().then(() => {
+      this.options.disposeSystemSecrets?.();
+    });
+    if (this.options.gracefulShutdown) {
+      await dispose;
+    }
+  }
+
+  waitUntilIdle(): Promise<void> {
+    return this.taskQueue.onIdle();
   }
 
   protected onReadyToClaimTask(): Promise<void> {
@@ -247,7 +255,7 @@ export class TaskWorker {
       | undefined;
 
     try {
-      runContext.assertInitialized();
+      await runContext.waitUntilReady();
       const auditParameters = runContext.redacter.redactJson(
         task.spec.parameters,
       ) as JsonObject;

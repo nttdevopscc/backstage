@@ -358,18 +358,12 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
         options.contextWithoutSecrets,
         options.templateRenderer,
       );
-      for (const redaction of collectSecretRedactions(
-        value,
-        valueWithoutSecrets,
-        options.input,
-      )) {
-        options.runContext.registerSensitiveValue(redaction);
-      }
+      options.runContext.addSensitiveValues(
+        collectSecretRedactions(value, valueWithoutSecrets, options.input),
+      );
       return { value, valueWithoutSecrets };
     } catch {
-      for (const redaction of extractStringValues(value)) {
-        options.runContext.registerSensitiveValue(redaction);
-      }
+      options.runContext.addSensitiveValues(extractStringValues(value));
       return { value, valueWithoutSecrets: undefined };
     }
   }
@@ -385,7 +379,11 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
     workspacePath: string,
     decision: PolicyDecision,
   ) {
-    const stepTrack = await this.tracker.stepStart(task, step);
+    const stepTrack = await this.tracker.stepStart(
+      task,
+      step,
+      runContext.redacter,
+    );
     let workspaceSerializationAttempted = false;
     const { taskLogger } = createStepLogger({
       task,
@@ -816,7 +814,7 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
     try {
       await task.rehydrateWorkspace?.({ taskId, targetPath: workspacePath });
 
-      const taskTrack = await this.tracker.taskStart(task);
+      const taskTrack = await this.tracker.taskStart(task, runContext.redacter);
       await fs.ensureDir(workspacePath);
 
       const context: TemplateContext = {
@@ -1026,9 +1024,11 @@ function scaffoldingTracker(metrics: MetricsService) {
     unit: 's',
   });
 
-  async function taskStart(task: TaskContext) {
+  async function taskStart(task: TaskContext, redacter: TaskRedacter) {
     await task.emitLog(`Starting up task with ${task.spec.steps.length} steps`);
-    const template = task.spec.templateInfo?.entityRef || '';
+    const template = redacter.redactString(
+      task.spec.templateInfo?.entityRef || '',
+    );
 
     const startTime = process.hrtime();
     const taskTimer = promTaskDuration.startTimer({
@@ -1108,17 +1108,24 @@ function scaffoldingTracker(metrics: MetricsService) {
     };
   }
 
-  async function stepStart(task: TaskContext, step: TaskStep) {
+  async function stepStart(
+    task: TaskContext,
+    step: TaskStep,
+    redacter: TaskRedacter,
+  ) {
     await task.emitLog(`Beginning step ${step.name}`, {
       stepId: step.id,
       status: 'processing',
     });
-    const template = task.spec.templateInfo?.entityRef || '';
+    const template = redacter.redactString(
+      task.spec.templateInfo?.entityRef || '',
+    );
+    const stepName = redacter.redactString(step.name);
 
     const startTime = process.hrtime();
     const stepTimer = promStepDuration.startTimer({
       template,
-      step: step.name,
+      step: stepName,
     });
 
     function endTime() {
@@ -1133,15 +1140,15 @@ function scaffoldingTracker(metrics: MetricsService) {
       });
       promStepCount.inc({
         template,
-        step: step.name,
+        step: stepName,
         result: 'ok',
       });
       stepTimer({ result: 'ok' });
 
-      stepCount.add(1, { template, step: step.name, result: 'ok' });
+      stepCount.add(1, { template, step: stepName, result: 'ok' });
       stepDuration.record(endTime(), {
         template,
-        step: step.name,
+        step: stepName,
         result: 'ok',
       });
     }
@@ -1149,15 +1156,15 @@ function scaffoldingTracker(metrics: MetricsService) {
     async function markCancelled() {
       promStepCount.inc({
         template,
-        step: step.name,
+        step: stepName,
         result: 'cancelled',
       });
       stepTimer({ result: 'cancelled' });
 
-      stepCount.add(1, { template, step: step.name, result: 'cancelled' });
+      stepCount.add(1, { template, step: stepName, result: 'cancelled' });
       stepDuration.record(endTime(), {
         template,
-        step: step.name,
+        step: stepName,
         result: 'cancelled',
       });
     }
@@ -1165,15 +1172,15 @@ function scaffoldingTracker(metrics: MetricsService) {
     async function markFailed() {
       promStepCount.inc({
         template,
-        step: step.name,
+        step: stepName,
         result: 'failed',
       });
       stepTimer({ result: 'failed' });
 
-      stepCount.add(1, { template, step: step.name, result: 'failed' });
+      stepCount.add(1, { template, step: stepName, result: 'failed' });
       stepDuration.record(endTime(), {
         template,
-        step: step.name,
+        step: stepName,
         result: 'failed',
       });
     }
@@ -1185,10 +1192,10 @@ function scaffoldingTracker(metrics: MetricsService) {
       );
       stepTimer({ result: 'skipped' });
 
-      stepCount.add(1, { template, step: step.name, result: 'skipped' });
+      stepCount.add(1, { template, step: stepName, result: 'skipped' });
       stepDuration.record(endTime(), {
         template,
-        step: step.name,
+        step: stepName,
         result: 'skipped',
       });
     }

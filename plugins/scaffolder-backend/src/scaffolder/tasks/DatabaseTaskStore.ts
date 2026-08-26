@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { JsonObject, JsonValue } from '@backstage/types';
+import { JsonObject } from '@backstage/types';
 import {
   DatabaseService,
   resolvePackagePath,
@@ -86,12 +86,10 @@ type RawDbTaskRedactionsRow = {
   values: string;
 };
 
-function projectTaskSpec(spec: TaskSpec, secrets: TaskSecrets | undefined) {
+function constrainRedactions(values: Iterable<string>): string[] {
   const redacter = new TaskRedacter();
-  redacter.add(collectTaskSecretValues(secrets));
-  return redacter.redactJson(
-    spec as unknown as JsonValue,
-  ) as unknown as TaskSpec;
+  redacter.add(values);
+  return redacter.valuesForPersistence;
 }
 
 /**
@@ -101,6 +99,16 @@ export type DatabaseTaskStoreOptions = {
   database: DatabaseService | Knex;
   events?: EventsService;
   /**
+   * Supplies the current system secret set used to protect event payloads.
+   * Task events are suppressed when events are configured without this source.
+   */
+  systemSecrets?: {
+    subscribe(listener: (secrets: ReadonlySet<string>) => void): {
+      secrets: ReadonlySet<string>;
+      unsubscribe(): void;
+    };
+  };
+  /**
    * Whether automatic task recovery is enabled. When enabled, task secrets are
    * retained until the task reaches a terminal state so that a recovered task
    * can resume. When disabled (the default), secrets are cleared as soon as the
@@ -108,6 +116,10 @@ export type DatabaseTaskStoreOptions = {
    */
   recoverTasksEnabled?: boolean;
 };
+
+type DatabaseSystemSecretProvider = NonNullable<
+  DatabaseTaskStoreOptions['systemSecrets']
+>;
 
 /**
  * Type guard to help DatabaseTaskStore understand when database is DatabaseService vs. when database is a Knex instance.
@@ -151,6 +163,7 @@ export class DatabaseTaskStore implements TaskStore {
     return new DatabaseTaskStore(
       client,
       options.events,
+      options.systemSecrets,
       options.recoverTasksEnabled ?? false,
     );
   }
@@ -228,11 +241,36 @@ export class DatabaseTaskStore implements TaskStore {
   private constructor(
     client: Knex,
     events: EventsService | undefined,
+    private readonly systemSecrets: DatabaseSystemSecretProvider | undefined,
     recoverTasksEnabled: boolean,
   ) {
     this.db = client;
     this.events = events;
     this.recoverTasksEnabled = recoverTasksEnabled;
+  }
+
+  private async publishTaskEvent(
+    taskId: string,
+    eventPayload: JsonObject,
+  ): Promise<void> {
+    if (!this.events || !this.systemSecrets) {
+      return;
+    }
+
+    const redacter = new TaskRedacter();
+    const subscription = this.systemSecrets.subscribe(values => {
+      redacter.add(values);
+    });
+    try {
+      redacter.add(subscription.secrets);
+      redacter.add(await this.getTaskRedactions({ taskId }));
+      await this.events.publish({
+        topic: 'scaffolder.task',
+        eventPayload: redacter.redactJson(eventPayload) as JsonObject,
+      });
+    } finally {
+      subscription.unsubscribe();
+    }
   }
 
   private getState(task: Pick<RawDbTaskRow, 'id' | 'state'>) {
@@ -446,25 +484,24 @@ export class DatabaseTaskStore implements TaskStore {
       });
       await tx<RawDbTaskRedactionsRow>('task_redactions').insert({
         task_id: taskId,
-        values: JSON.stringify(collectTaskSecretValues(options.secrets)),
+        values: JSON.stringify(
+          constrainRedactions(collectTaskSecretValues(options.secrets)),
+        ),
       });
     });
 
-    this.events?.publish({
-      topic: 'scaffolder.task',
-      eventPayload: {
-        id: taskId,
-        spec: projectTaskSpec(options.spec, options.secrets),
-        createdBy: options.createdBy,
-        status: 'open',
-      },
+    await this.publishTaskEvent(taskId, {
+      id: taskId,
+      spec: options.spec as unknown as JsonObject,
+      createdBy: options.createdBy,
+      status: 'open',
     });
 
     return { taskId };
   }
 
   async claimTask(): Promise<SerializedTask | undefined> {
-    return this.db.transaction(async tx => {
+    const claimed = await this.db.transaction(async tx => {
       const [task] = await tx<RawDbTaskRow>('tasks')
         .where({
           status: 'open',
@@ -517,20 +554,19 @@ export class DatabaseTaskStore implements TaskStore {
       };
       const secrets = this.parseTaskSecrets(task);
 
-      this.events?.publish({
-        topic: 'scaffolder.task',
-        eventPayload: {
-          id: ret.id,
-          spec: projectTaskSpec(ret.spec, secrets),
-          status: ret.status,
-          lastHeartbeatAt: ret.lastHeartbeatAt,
-          createdAt: ret.createdAt,
-          createdBy: ret.createdBy,
-        },
-      });
-
       return { ...ret, secrets };
     });
+    if (claimed) {
+      await this.publishTaskEvent(claimed.id, {
+        id: claimed.id,
+        spec: claimed.spec as unknown as JsonObject,
+        status: claimed.status,
+        lastHeartbeatAt: claimed.lastHeartbeatAt,
+        createdAt: claimed.createdAt,
+        createdBy: claimed.createdBy,
+      });
+    }
+    return claimed;
   }
 
   async heartbeatTask(taskId: string): Promise<void> {
@@ -576,7 +612,7 @@ export class DatabaseTaskStore implements TaskStore {
       );
     }
 
-    await this.db.transaction(async tx => {
+    const eventPayload = await this.db.transaction(async tx => {
       const [task] = await tx<RawDbTaskRow>('tasks')
         .where({
           id: taskId,
@@ -590,6 +626,10 @@ export class DatabaseTaskStore implements TaskStore {
           'created_at',
           'created_by',
         ]);
+
+      if (!task) {
+        throw new Error(`No task with taskId ${taskId} found`);
+      }
 
       const updateTask = async (criteria: {
         id: string;
@@ -608,17 +648,6 @@ export class DatabaseTaskStore implements TaskStore {
           );
         }
 
-        this.events?.publish({
-          topic: 'scaffolder.task',
-          eventPayload: {
-            id: taskId,
-            status: status,
-            lastHeartbeatAt: task.last_heartbeat_at,
-            createdAt: task.created_at,
-            createdBy: task.created_by,
-          },
-        });
-
         await tx<RawDbTaskEventRow>('task_events')
           .insert({
             task_id: taskId,
@@ -626,21 +655,24 @@ export class DatabaseTaskStore implements TaskStore {
             body: JSON.stringify(eventBody),
           })
           .returning('id');
+
+        return {
+          id: taskId,
+          status: status,
+          lastHeartbeatAt: task.last_heartbeat_at,
+          createdAt: task.created_at,
+          createdBy: task.created_by,
+        };
       };
 
       if (status === 'cancelled') {
-        await updateTask({
+        return await updateTask({
           id: taskId,
         });
-        return;
       }
 
       if (task.status === 'cancelled') {
-        return;
-      }
-
-      if (!task) {
-        throw new Error(`No task with taskId ${taskId} found`);
+        return undefined;
       }
       if (task.status !== oldStatus) {
         throw new ConflictError(
@@ -649,11 +681,14 @@ export class DatabaseTaskStore implements TaskStore {
         );
       }
 
-      await updateTask({
+      return await updateTask({
         id: taskId,
         status: oldStatus,
       });
     });
+    if (eventPayload) {
+      await this.publishTaskEvent(taskId, eventPayload);
+    }
   }
 
   async emitLogEvent(
@@ -712,13 +747,6 @@ export class DatabaseTaskStore implements TaskStore {
     taskId: string;
     values: Iterable<string>;
   }): Promise<void> {
-    const additions = Array.from(options.values, value => value.trim()).filter(
-      value => value.length > 1,
-    );
-    if (additions.length === 0) {
-      return;
-    }
-
     await this.db.transaction(async tx => {
       const [result] = await tx<RawDbTaskRedactionsRow>('task_redactions')
         .where({ task_id: options.taskId })
@@ -730,7 +758,10 @@ export class DatabaseTaskStore implements TaskStore {
         );
       }
       const current = this.parseTaskRedactions(result.values, options.taskId);
-      const values = Array.from(new Set([...current, ...additions]));
+      const redacter = new TaskRedacter();
+      redacter.add(current);
+      redacter.add(options.values);
+      const values = redacter.valuesForPersistence;
       const updated = await tx<RawDbTaskRedactionsRow>('task_redactions')
         .where({ task_id: options.taskId })
         .update({ values: JSON.stringify(values) });
@@ -839,14 +870,11 @@ export class DatabaseTaskStore implements TaskStore {
       return event;
     });
 
-    this.events?.publish({
-      topic: 'scaffolder.task',
-      eventPayload: {
-        id: ret.id,
-        taskId,
-        status: 'cancelled',
-        body,
-      },
+    await this.publishTaskEvent(taskId, {
+      id: ret.id,
+      taskId,
+      status: 'cancelled',
+      body,
     });
   }
 
@@ -880,12 +908,10 @@ export class DatabaseTaskStore implements TaskStore {
             `Task redaction history is missing for task '${taskId}'`,
           );
         }
-        const values = Array.from(
-          new Set([
-            ...this.parseTaskRedactions(history.values, taskId),
-            ...collectTaskSecretValues(secrets),
-          ]),
-        );
+        const values = constrainRedactions([
+          ...this.parseTaskRedactions(history.values, taskId),
+          ...collectTaskSecretValues(secrets),
+        ]);
         await tx<RawDbTaskRedactionsRow>('task_redactions')
           .where({ task_id: taskId })
           .update({ values: JSON.stringify(values) });
@@ -922,6 +948,7 @@ export class DatabaseTaskStore implements TaskStore {
     options: TaskStoreRecoverTaskOptions,
   ): Promise<{ ids: string[] }> {
     const taskIdsToRecover: string[] = [];
+    const eventPayloads: Array<{ taskId: string; payload: JsonObject }> = [];
     const timeoutS = Duration.fromObject(options.timeout).as('seconds');
 
     await this.db.transaction(async tx => {
@@ -954,9 +981,9 @@ export class DatabaseTaskStore implements TaskStore {
           })
           .returning('id');
 
-        this.events?.publish({
-          topic: 'scaffolder.task',
-          eventPayload: {
+        eventPayloads.push({
+          taskId: id,
+          payload: {
             id: ret.id,
             taskId: id,
             status: 'recovered',
@@ -965,6 +992,10 @@ export class DatabaseTaskStore implements TaskStore {
         });
       }
     });
+
+    for (const { taskId, payload } of eventPayloads) {
+      await this.publishTaskEvent(taskId, payload);
+    }
 
     return { ids: taskIdsToRecover };
   }

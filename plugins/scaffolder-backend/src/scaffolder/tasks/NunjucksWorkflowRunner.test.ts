@@ -50,6 +50,7 @@ import { register } from 'prom-client';
 import { collectTemplateCapabilities } from '../../util/templating';
 import { TaskWorker } from './TaskWorker';
 import { TaskRunContext } from './TaskRunContext';
+import type { MetricsService } from '@backstage/backend-plugin-api/alpha';
 
 describe('NunjucksWorkflowRunner', () => {
   let actionRegistry: TemplateActionRegistry;
@@ -1415,6 +1416,50 @@ describe('NunjucksWorkflowRunner', () => {
       expect(stripAnsi(failedLog?.[0])).toContain(
         'Error: Failed to read https://example.com',
       );
+    });
+
+    it('redacts task and step metric attributes', async () => {
+      const secret = 'metrics-secret-value';
+      const metricAttributes: unknown[] = [];
+      const metrics = {
+        createCounter: () => ({
+          add: (_value: number, attributes: unknown) => {
+            metricAttributes.push(attributes);
+          },
+        }),
+        createHistogram: () => ({
+          record: (_value: number, attributes: unknown) => {
+            metricAttributes.push(attributes);
+          },
+        }),
+      } as unknown as MetricsService;
+      const metricsRunner = new NunjucksWorkflowRunner({
+        actionRegistry,
+        integrations,
+        workingDirectory: mockDir.path,
+        logger,
+        permissions: mockedPermissionApi,
+        metrics,
+      });
+      const task = createMockTaskWithSpec(
+        {
+          steps: [
+            {
+              id: 'test',
+              name: secret,
+              action: 'jest-mock-action',
+            },
+          ],
+          templateInfo: { entityRef: secret },
+          user: { ref: secret },
+        },
+        { secret },
+      );
+
+      await executeTask(metricsRunner, task);
+
+      expect(JSON.stringify(metricAttributes)).not.toContain(secret);
+      expect(JSON.stringify(metricAttributes)).toContain('***');
     });
 
     it('registers a native object key from each before validation can expose it', async () => {

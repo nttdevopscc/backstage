@@ -61,6 +61,7 @@ import {
 import { PermissionCriteria } from '@backstage/plugin-permission-common';
 import { TaskRedacter } from './TaskRedacter';
 import { collectTaskSecretValues } from './taskSecrets';
+import type { SystemSecretProvider } from './TaskRunContext';
 
 function projectTask(
   task: SerializedTask,
@@ -365,6 +366,7 @@ export class StorageTaskBroker implements TaskBroker {
   private readonly auth?: AuthService;
   private readonly workspaceProvider?: WorkspaceProvider;
   private readonly auditor?: AuditorService;
+  private readonly systemSecrets?: SystemSecretProvider;
 
   constructor(
     storage: TaskStore,
@@ -373,6 +375,7 @@ export class StorageTaskBroker implements TaskBroker {
     auth?: AuthService,
     additionalWorkspaceProviders?: Record<string, WorkspaceProvider>,
     auditor?: AuditorService,
+    systemSecrets?: SystemSecretProvider,
   ) {
     this.storage = storage;
     this.logger = logger;
@@ -383,6 +386,7 @@ export class StorageTaskBroker implements TaskBroker {
       config,
     );
     this.auditor = auditor;
+    this.systemSecrets = systemSecrets;
   }
 
   async list(options?: {
@@ -421,17 +425,33 @@ export class StorageTaskBroker implements TaskBroker {
     task: SerializedTask,
   ): Promise<TaskRedacter> {
     const redacter = new TaskRedacter();
-    if (task.secrets) {
-      redacter.add(collectTaskSecretValues(task.secrets));
+    const systemSubscription = this.systemSecrets?.subscribe(secrets => {
+      redacter.add(secrets);
+    });
+    if (systemSubscription) {
+      redacter.add(systemSubscription.secrets);
     }
-    if (this.storage.getTaskRedactions) {
-      try {
-        redacter.add(await this.storage.getTaskRedactions({ taskId: task.id }));
-      } catch {
+    try {
+      if (task.secrets) {
+        redacter.add(collectTaskSecretValues(task.secrets));
+      }
+      if (this.storage.getTaskRedactions) {
+        try {
+          redacter.add(
+            await this.storage.getTaskRedactions({ taskId: task.id }),
+          );
+        } catch {
+          if (task.spec.parameters) {
+            redacter.addJson(task.spec.parameters as unknown as JsonValue);
+          }
+        }
+      } else if (task.spec.parameters) {
         redacter.addJson(task.spec.parameters as unknown as JsonValue);
       }
+      return redacter;
+    } finally {
+      systemSubscription?.unsubscribe();
     }
-    return redacter;
   }
 
   private async registerCancellable(
@@ -554,6 +574,12 @@ export class StorageTaskBroker implements TaskBroker {
       let cancelled = false;
       let omitEventBodies = false;
       const redacter = new TaskRedacter();
+      const systemSubscription = this.systemSecrets?.subscribe(secrets => {
+        redacter.add(secrets);
+      });
+      if (systemSubscription) {
+        redacter.add(systemSubscription.secrets);
+      }
 
       (async () => {
         const task = await this.storage.getTask(taskId);
@@ -580,6 +606,13 @@ export class StorageTaskBroker implements TaskBroker {
           const { events } = result;
           if (events.length) {
             after = events[events.length - 1].id;
+            if (!omitEventBodies && this.storage.getTaskRedactions) {
+              try {
+                redacter.add(await this.storage.getTaskRedactions({ taskId }));
+              } catch {
+                omitEventBodies = true;
+              }
+            }
             observer.next({
               events: omitEventBodies
                 ? omitUnavailableEventBodies(events)
@@ -593,6 +626,7 @@ export class StorageTaskBroker implements TaskBroker {
 
       return () => {
         cancelled = true;
+        systemSubscription?.unsubscribe();
       };
     });
   }

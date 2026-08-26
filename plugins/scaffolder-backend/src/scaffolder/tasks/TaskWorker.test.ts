@@ -861,7 +861,7 @@ describe('TaskWorker internals', () => {
     }
     await new Promise(resolve => setTimeout(resolve));
 
-    expect(stopped).toBe(false);
+    expect(stopped).toBe(true);
     for (const { task } of inflightTasks) {
       await task.flushRedactions();
       expect(task.redacter.redactString('rotated-during-shutdown')).toBe('***');

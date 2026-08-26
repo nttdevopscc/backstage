@@ -220,8 +220,9 @@ async function validateSecrets(options: {
   secrets: Record<string, unknown>;
   res: express.Response;
   auditorEvent?: AuditorServiceEvent;
+  redacter: TaskRedacter;
 }): Promise<boolean> {
-  const { template, secrets, res, auditorEvent } = options;
+  const { template, secrets, res, auditorEvent, redacter } = options;
   if (!template.spec.secrets?.schema) {
     return true;
   }
@@ -235,8 +236,11 @@ async function validateSecrets(options: {
     error: new InputError('Secrets validation failed'),
   });
 
+  const errors = formatSecretsValidationErrors(result);
   res.status(400).json({
-    errors: formatSecretsValidationErrors(result),
+    errors: redacter.redactJson(
+      errors as unknown as JsonValue,
+    ) as unknown as typeof errors,
   });
   return false;
 }
@@ -257,7 +261,10 @@ export function createRequestRedaction(options: {
   systemSecrets: SystemSecretProvider;
   secrets?: Record<string, unknown>;
 }) {
-  const redacter = new TaskRedacter();
+  const redacter = new TaskRedacter({
+    maxValues: 128,
+    maxTotalLength: 16 * 1024,
+  });
   const subscription = options.systemSecrets.subscribe(secrets => {
     redacter.add(secrets);
   });
@@ -281,17 +288,31 @@ export function createRequestRedaction(options: {
     }
   }
 
+  let requestBody = options.request.body as JsonValue;
+  if (
+    options.secrets &&
+    requestBody &&
+    typeof requestBody === 'object' &&
+    !Array.isArray(requestBody)
+  ) {
+    requestBody = Object.fromEntries(
+      Object.entries(requestBody).map(([key, value]) => [
+        key,
+        key === 'secrets' ? {} : value,
+      ]),
+    ) as JsonObject;
+  }
+
   const request = Object.create(options.request) as express.Request;
   Object.defineProperty(request, 'body', {
     configurable: true,
     enumerable: true,
-    value: redacter.redactJson(options.request.body as JsonValue),
+    value: redacter.redactJson(requestBody),
   });
-  Object.defineProperty(request, 'headers', {
-    configurable: true,
-    enumerable: true,
-    value: redacter.redactJson(options.request.headers as unknown as JsonValue),
-  });
+  // Keep the original headers available because AuditorService uses the
+  // request to resolve the actor. The authorization value is still registered
+  // above so that audit metadata, errors, and other outward projections redact
+  // it if it is repeated there.
   const protectCall = async <T>(operation: () => Promise<T>): Promise<T> => {
     try {
       return await operation();
@@ -400,6 +421,7 @@ export async function createRouter(
     const databaseTaskStore = await DatabaseTaskStore.create({
       database,
       events: eventsService,
+      systemSecrets,
       recoverTasksEnabled: isTaskRecoveryEnabled(config),
     });
     taskBroker = new StorageTaskBroker(
@@ -409,6 +431,7 @@ export async function createRouter(
       auth,
       additionalWorkspaceProviders,
       auditor,
+      systemSecrets,
     );
 
     if (scheduler && databaseTaskStore.listStaleTasks) {
@@ -457,11 +480,10 @@ export async function createRouter(
   };
 
   const workers: TaskWorker[] = [];
+  const gracefulShutdown = config.getOptionalBoolean(
+    'scaffolder.EXPERIMENTAL_gracefulShutdown',
+  );
   if (concurrentTasksLimit !== 0) {
-    const gracefulShutdown = config.getOptionalBoolean(
-      'scaffolder.EXPERIMENTAL_gracefulShutdown',
-    );
-
     const worker = await TaskWorker.create({
       taskBroker,
       actionRegistry,
@@ -489,7 +511,16 @@ export async function createRouter(
 
   const shutdownWorkers = async () => {
     await Promise.allSettled(workers.map(worker => worker.stop()));
-    systemSecrets.close();
+    const closeSystemSecrets = Promise.all(
+      workers.map(worker => worker.waitUntilIdle()),
+    ).then(() => systemSecrets.close());
+    if (gracefulShutdown || workers.length === 0) {
+      await closeSystemSecrets;
+    } else {
+      void closeSystemSecrets.catch(() => {
+        logger.error('Failed to close the Scaffolder system secret source');
+      });
+    }
   };
 
   if (options.lifecycle) {
@@ -755,6 +786,7 @@ export async function createRouter(
           secrets: req.body.secrets ?? {},
           res,
           auditorEvent,
+          redacter: requestRedaction.redacter,
         });
         if (!secretsValid) {
           return;
@@ -1059,6 +1091,7 @@ export async function createRouter(
             secrets: req.body.secrets ?? {},
             res,
             auditorEvent,
+            redacter: requestRedaction.redacter,
           });
           if (!secretsValid) {
             return;
@@ -1352,6 +1385,7 @@ export async function createRouter(
           secrets: body.secrets ?? {},
           res,
           auditorEvent,
+          redacter: requestRedaction.redacter,
         });
         if (!secretsValid) {
           return;
@@ -1433,22 +1467,38 @@ export async function createRouter(
       }
     })
     .post('/v2/autocomplete/:provider/:resource', async (req, res) => {
-      const { token, context } = req.body;
-      const { provider, resource } = req.params;
-
-      if (!token) throw new InputError('Missing token query parameter');
-
-      if (!autocompleteHandlers[provider]) {
-        throw new InputError(`Unsupported provider: ${provider}`);
-      }
-
-      const { results } = await autocompleteHandlers[provider]({
-        resource,
-        token,
-        context,
+      const requestRedaction = createRequestRedaction({
+        request: req,
+        systemSecrets,
       });
 
-      res.status(200).json({ results });
+      try {
+        const { token, context } = req.body;
+        const { provider, resource } = req.params;
+        requestRedaction.redacter.add([token]);
+
+        if (!token) throw new InputError('Missing token query parameter');
+
+        if (!autocompleteHandlers[provider]) {
+          throw new InputError(`Unsupported provider: ${provider}`);
+        }
+
+        const { results } = await autocompleteHandlers[provider]({
+          resource,
+          token,
+          context,
+        });
+
+        res.status(200).json(
+          requestRedaction.redacter.redactJson({
+            results,
+          }) as JsonObject,
+        );
+      } catch (error) {
+        throw requestRedaction.redacter.redactError(error);
+      } finally {
+        requestRedaction.dispose();
+      }
     })
     .get('/v2/templating-extensions', async (_req, res) => {
       res.status(200).json({

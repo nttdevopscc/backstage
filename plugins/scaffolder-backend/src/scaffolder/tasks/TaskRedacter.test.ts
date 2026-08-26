@@ -15,7 +15,7 @@
  */
 
 import { JsonObject } from '@backstage/types';
-import { TaskRedacter } from './TaskRedacter';
+import { TASK_REDACTION_OVERFLOW, TaskRedacter } from './TaskRedacter';
 
 describe('TaskRedacter', () => {
   describe('strings', () => {
@@ -46,11 +46,57 @@ describe('TaskRedacter', () => {
       expect(redacter.redactString('abcdefghi')).toBe('***');
     });
 
+    it('merges a later match that bridges earlier disjoint ranges', () => {
+      const redacter = new TaskRedacter();
+      redacter.add(['ab', 'ef', 'bcdefg']);
+
+      expect(redacter.redactString('abcdefg')).toBe('***');
+    });
+
     it('trims surrounding whitespace and ignores short values', () => {
       const redacter = new TaskRedacter();
       redacter.add(['', 'x', '  secret-with-whitespace  \n']);
 
       expect(redacter.redactString('x secret-with-whitespace')).toBe('x ***');
+    });
+
+    it('fails closed when configured redaction limits are exceeded', () => {
+      const redacter = new TaskRedacter({
+        maxValues: 2,
+        maxTotalLength: 100,
+      });
+
+      redacter.add(['first-secret', 'second-secret', 'third-secret']);
+
+      expect(redacter.redactString('otherwise public')).toBe('***');
+      expect(redacter.redactJson({ public: 'value' })).toEqual({
+        '***': '***',
+      });
+      expect(redacter.redactBuffer(Buffer.from('otherwise public'))).toEqual(
+        Buffer.from('***'),
+      );
+    });
+
+    it('fails closed before retaining an oversized sensitive value', () => {
+      const redacter = new TaskRedacter({ maxTotalLength: 5 });
+
+      redacter.addJson({ nested: 'oversized-secret' });
+
+      expect(redacter.redactString('otherwise public')).toBe('***');
+    });
+
+    it('uses finite defaults and persists fail-closed overflow state', () => {
+      const redacter = new TaskRedacter();
+
+      redacter.add(
+        Array.from({ length: 129 }, (_, index) => `sensitive-${index}`),
+      );
+
+      expect(redacter.redactsAll).toBe(true);
+      expect(redacter.valuesForPersistence).toEqual([TASK_REDACTION_OVERFLOW]);
+      const restored = new TaskRedacter();
+      restored.add(redacter.valuesForPersistence);
+      expect(restored.redactString('otherwise public')).toBe('***');
     });
   });
 

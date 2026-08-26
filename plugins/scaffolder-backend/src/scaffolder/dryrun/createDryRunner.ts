@@ -194,6 +194,7 @@ export function createDryRunner(options: TemplateTesterCreateOptions) {
       } catch (error) {
         throw runContext.redacter.redactError(error);
       }
+      await runContext.waitUntilReady();
 
       if (!extraction.promise) {
         throw new Error('Content extraction step was skipped');
