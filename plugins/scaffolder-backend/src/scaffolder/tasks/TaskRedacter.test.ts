@@ -85,6 +85,16 @@ describe('TaskRedacter', () => {
       expect(redacter.redactString('otherwise public')).toBe('***');
     });
 
+    it('fails closed when an input contains excessive disjoint matches', () => {
+      const redacter = new TaskRedacter();
+      redacter.add(['aa']);
+      const input = 'aaX'.repeat(Math.ceil((10 * 1024 * 1024) / 3));
+
+      const result = redacter.redactString(input);
+      expect(result).toHaveLength(3);
+      expect(result).toBe('***');
+    });
+
     it('uses finite defaults and persists fail-closed overflow state', () => {
       const redacter = new TaskRedacter();
 
@@ -169,6 +179,15 @@ describe('TaskRedacter', () => {
       );
       expect(input).toEqual(
         Buffer.from([0xff, ...Buffer.from('secret'), 0x00, 0xfe]),
+      );
+    });
+
+    it('fails closed when a buffer contains excessive disjoint matches', () => {
+      const redacter = new TaskRedacter({ maxMatches: 2 });
+      redacter.add(['aa']);
+
+      expect(redacter.redactBuffer(Buffer.from('aaXaaXaa'))).toEqual(
+        Buffer.from('***'),
       );
     });
   });

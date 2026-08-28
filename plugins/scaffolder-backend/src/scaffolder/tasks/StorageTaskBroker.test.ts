@@ -494,6 +494,81 @@ describe('StorageTaskBroker', () => {
     expect(task.done).toBe(true);
   });
 
+  it('redacts task and system secrets from stale-task failures', async () => {
+    const isolatedStorage = await createStore();
+    const taskSecret = 'stale-task-secret';
+    const systemSecret = 'stale-system-secret';
+    const { taskId } = await isolatedStorage.createTask({
+      spec: { steps: [] } as unknown as TaskSpec,
+      secrets: { token: taskSecret },
+    });
+    jest.spyOn(isolatedStorage, 'listStaleTasks').mockResolvedValueOnce({
+      tasks: [{ taskId }],
+    });
+    jest
+      .spyOn(isolatedStorage, 'completeTask')
+      .mockRejectedValueOnce(
+        new Error(`failed with ${taskSecret} and ${systemSecret}`),
+      );
+    const taskLogger = mockServices.logger.mock();
+    const auditEvent = { success: jest.fn(), fail: jest.fn() };
+    const auditor = mockServices.auditor.mock();
+    auditor.createEvent.mockResolvedValue(auditEvent);
+    const broker = new StorageTaskBroker(
+      isolatedStorage,
+      taskLogger,
+      undefined,
+      undefined,
+      undefined,
+      auditor,
+      {
+        subscribe: () => ({
+          secrets: new Set([systemSecret]),
+          unsubscribe() {},
+        }),
+      },
+    );
+
+    await broker.vacuumTasks({ timeoutS: 2 });
+
+    expect(JSON.stringify(taskLogger.warn.mock.calls)).not.toContain(
+      taskSecret,
+    );
+    expect(JSON.stringify(taskLogger.warn.mock.calls)).not.toContain(
+      systemSecret,
+    );
+    expect(auditEvent.fail).toHaveBeenCalledWith({
+      error: expect.objectContaining({
+        message: 'failed with *** and ***',
+      }),
+    });
+  });
+
+  it('redacts system secrets from stale-task discovery failures', async () => {
+    const systemSecret = 'stale-discovery-system-secret';
+    jest
+      .spyOn(storage, 'listStaleTasks')
+      .mockRejectedValueOnce(new Error(`failed with ${systemSecret}`));
+    const broker = new StorageTaskBroker(
+      storage,
+      mockServices.logger.mock(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        subscribe: () => ({
+          secrets: new Set([systemSecret]),
+          unsubscribe() {},
+        }),
+      },
+    );
+
+    await expect(broker.vacuumTasks({ timeoutS: 2 })).rejects.toMatchObject({
+      message: 'failed with ***',
+    });
+  });
+
   it('should list all tasks', async () => {
     const broker = new StorageTaskBroker(storage, logger);
     const { taskId } = await broker.dispatch(emptyTaskSpec);

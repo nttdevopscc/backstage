@@ -22,6 +22,7 @@ export const TASK_REDACTION_OVERFLOW = '\0scaffolder-redaction-overflow\0';
 
 const DEFAULT_MAX_VALUES = 128;
 const DEFAULT_MAX_TOTAL_LENGTH = 16 * 1024;
+const DEFAULT_MAX_MATCHES = 10_000;
 
 type MatcherNode = {
   transitions: Map<number, number>;
@@ -79,7 +80,11 @@ class MultiPatternMatcher {
     }
   }
 
-  findMatches(length: number, symbolAt: (index: number) => number): Match[] {
+  findMatches(
+    length: number,
+    symbolAt: (index: number) => number,
+    maxMatches: number,
+  ): Match[] | undefined {
     const matches: Match[] = [];
     let state = 0;
     for (let index = 0; index < length; index += 1) {
@@ -99,6 +104,9 @@ class MultiPatternMatcher {
         start = Math.min(start, matches.pop()!.start);
       }
       matches.push({ start, end: index + 1 });
+      if (matches.length > maxMatches) {
+        return undefined;
+      }
     }
     return matches;
   }
@@ -118,14 +126,20 @@ export class TaskRedacter {
   readonly #values = new Set<string>();
   readonly #maxValues: number;
   readonly #maxTotalLength: number;
+  readonly #maxMatches: number;
   #totalLength = 0;
   #redactAll = false;
   #stringMatcher?: MultiPatternMatcher;
   #bufferMatcher?: MultiPatternMatcher;
 
-  constructor(options?: { maxValues?: number; maxTotalLength?: number }) {
+  constructor(options?: {
+    maxValues?: number;
+    maxTotalLength?: number;
+    maxMatches?: number;
+  }) {
     this.#maxValues = options?.maxValues ?? DEFAULT_MAX_VALUES;
     this.#maxTotalLength = options?.maxTotalLength ?? DEFAULT_MAX_TOTAL_LENGTH;
+    this.#maxMatches = options?.maxMatches ?? DEFAULT_MAX_MATCHES;
   }
 
   get redactsAll(): boolean {
@@ -161,6 +175,8 @@ export class TaskRedacter {
       }
 
       const value = valueToTrim.trim();
+      // Single-character placeholders such as "x" are common and would make
+      // ordinary diagnostics unreadable if they were treated as secrets.
       if (value.length <= 1 || this.#values.has(value)) {
         continue;
       }
@@ -219,10 +235,15 @@ export class TaskRedacter {
         return pattern;
       }),
     );
-    const matches = this.#stringMatcher.findMatches(value.length, index =>
-      value.charCodeAt(index),
+    const matches = this.#stringMatcher.findMatches(
+      value.length,
+      index => value.charCodeAt(index),
+      this.#maxMatches,
     );
 
+    if (!matches) {
+      return '***';
+    }
     if (matches.length === 0) {
       return value;
     }
@@ -276,7 +297,11 @@ export class TaskRedacter {
     const matches = this.#bufferMatcher.findMatches(
       value.length,
       index => value[index],
+      this.#maxMatches,
     );
+    if (!matches) {
+      return Buffer.from('***');
+    }
     if (matches.length === 0) {
       return Buffer.from(value);
     }

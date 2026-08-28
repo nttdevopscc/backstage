@@ -303,16 +303,57 @@ export function createRequestRedaction(options: {
     ) as JsonObject;
   }
 
+  // Routes resolve credentials on the original request before passing this
+  // facade to the auditor. The default HTTP auth service then reads its cached
+  // credentials through the prototype without needing raw headers here.
   const request = Object.create(options.request) as express.Request;
-  Object.defineProperty(request, 'body', {
-    configurable: true,
-    enumerable: true,
-    value: redacter.redactJson(requestBody),
+  Object.defineProperties(request, {
+    body: {
+      configurable: true,
+      enumerable: true,
+      get: () => redacter.redactJson(requestBody),
+    },
+    headers: {
+      configurable: true,
+      enumerable: true,
+      get: () =>
+        redacter.redactJson(
+          options.request.headers as JsonValue,
+        ) as express.Request['headers'],
+    },
+    rawHeaders: {
+      configurable: true,
+      enumerable: true,
+      get: () =>
+        options.request.rawHeaders?.map(value => redacter.redactString(value)),
+    },
+    originalUrl: {
+      configurable: true,
+      enumerable: true,
+      get: () =>
+        typeof options.request.originalUrl === 'string'
+          ? redacter.redactString(options.request.originalUrl)
+          : options.request.originalUrl,
+    },
+    url: {
+      configurable: true,
+      enumerable: true,
+      get: () =>
+        typeof options.request.url === 'string'
+          ? redacter.redactString(options.request.url)
+          : options.request.url,
+    },
+    query: {
+      configurable: true,
+      enumerable: true,
+      get: () => redacter.redactJson(options.request.query as JsonValue),
+    },
+    params: {
+      configurable: true,
+      enumerable: true,
+      get: () => redacter.redactJson(options.request.params as JsonValue),
+    },
   });
-  // Keep the original headers available because AuditorService uses the
-  // request to resolve the actor. The authorization value is still registered
-  // above so that audit metadata, errors, and other outward projections redact
-  // it if it is repeated there.
   const protectCall = async <T>(operation: () => Promise<T>): Promise<T> => {
     try {
       return await operation();
@@ -611,6 +652,8 @@ export async function createRouter(
         let auditorEvent: AuditorServiceEvent | undefined;
 
         try {
+          const credentials = await httpAuth.credentials(req);
+          requestRedaction.redacter.add([(credentials as any).token]);
           auditorEvent = requestRedaction.protectAuditorEvent(
             await auditor?.createEvent({
               eventId: 'template-parameter-schema',
@@ -618,8 +661,6 @@ export async function createRouter(
               meta: { templateRef: requestedTemplateRef },
             }),
           );
-          const credentials = await httpAuth.credentials(req);
-          requestRedaction.redacter.add([(credentials as any).token]);
 
           const template = await authorizeTemplate(req.params, credentials);
 
@@ -671,14 +712,14 @@ export async function createRouter(
       let auditorEvent: AuditorServiceEvent | undefined;
 
       try {
+        const credentials = await httpAuth.credentials(req);
+        requestRedaction.redacter.add([(credentials as any).token]);
         auditorEvent = requestRedaction.protectAuditorEvent(
           await auditor?.createEvent({
             eventId: 'action-fetch',
             request: requestRedaction.request,
           }),
         );
-        const credentials = await httpAuth.credentials(req);
-        requestRedaction.redacter.add([(credentials as any).token]);
         const list = await actionRegistry.list({ credentials });
         const actionsList = Array.from(list.values())
           .map(action => {
@@ -719,6 +760,8 @@ export async function createRouter(
         const { kind, namespace, name } = parseEntityRef(templateRef, {
           defaultKind: 'template',
         });
+        const credentials = await httpAuth.credentials(req);
+        requestRedaction.redacter.add([(credentials as any).token]);
         auditorEvent = requestRedaction.protectAuditorEvent(
           await auditor?.createEvent({
             eventId: 'task',
@@ -730,9 +773,6 @@ export async function createRouter(
             }) as JsonObject,
           }),
         );
-
-        const credentials = await httpAuth.credentials(req);
-        requestRedaction.redacter.add([(credentials as any).token]);
         await checkPermission({
           credentials,
           permissions: [taskCreatePermission],
@@ -852,6 +892,8 @@ export async function createRouter(
       let auditorEvent: AuditorServiceEvent | undefined;
 
       try {
+        const credentials = await httpAuth.credentials(req);
+        requestRedaction.redacter.add([(credentials as any).token]);
         auditorEvent = requestRedaction.protectAuditorEvent(
           await auditor?.createEvent({
             eventId: 'task',
@@ -859,8 +901,6 @@ export async function createRouter(
             meta: { actionType: 'list' },
           }),
         );
-        const credentials = await httpAuth.credentials(req);
-        requestRedaction.redacter.add([(credentials as any).token]);
 
         if (!taskBroker.list) {
           throw new Error(
@@ -948,6 +988,8 @@ export async function createRouter(
       let auditorEvent: AuditorServiceEvent | undefined;
 
       try {
+        const credentials = await httpAuth.credentials(req);
+        requestRedaction.redacter.add([(credentials as any).token]);
         auditorEvent = requestRedaction.protectAuditorEvent(
           await auditor?.createEvent({
             eventId: 'task',
@@ -955,8 +997,6 @@ export async function createRouter(
             meta: { actionType: 'get', taskId: taskId },
           }),
         );
-        const credentials = await httpAuth.credentials(req);
-        requestRedaction.redacter.add([(credentials as any).token]);
 
         const task = await taskBroker.get(taskId);
         if (task.secrets) {
@@ -1002,6 +1042,8 @@ export async function createRouter(
       let auditorEvent: AuditorServiceEvent | undefined;
 
       try {
+        const credentials = await httpAuth.credentials(req);
+        requestRedaction.redacter.add([(credentials as any).token]);
         auditorEvent = requestRedaction.protectAuditorEvent(
           await auditor?.createEvent({
             eventId: 'task',
@@ -1010,8 +1052,6 @@ export async function createRouter(
             meta: { actionType: 'cancel', taskId: taskId },
           }),
         );
-        const credentials = await httpAuth.credentials(req);
-        requestRedaction.redacter.add([(credentials as any).token]);
         const task = await taskBroker.get(taskId);
         if (task.secrets) {
           requestRedaction.redacter.add(collectTaskSecretValues(task.secrets));
@@ -1048,6 +1088,8 @@ export async function createRouter(
       let auditorEvent: AuditorServiceEvent | undefined;
 
       try {
+        const credentials = await httpAuth.credentials(req);
+        requestRedaction.redacter.add([(credentials as any).token]);
         auditorEvent = requestRedaction.protectAuditorEvent(
           await auditor?.createEvent({
             eventId: 'task',
@@ -1056,8 +1098,6 @@ export async function createRouter(
             meta: { actionType: 'retry', taskId: taskId },
           }),
         );
-        const credentials = await httpAuth.credentials(req);
-        requestRedaction.redacter.add([(credentials as any).token]);
         const task = await taskBroker.get(taskId);
 
         // Requires both read and create permissions
@@ -1136,6 +1176,8 @@ export async function createRouter(
       let auditorEvent: AuditorServiceEvent | undefined;
 
       try {
+        const credentials = await httpAuth.credentials(req);
+        requestRedaction.redacter.add([(credentials as any).token]);
         auditorEvent = requestRedaction.protectAuditorEvent(
           await auditor?.createEvent({
             eventId: 'task',
@@ -1143,8 +1185,6 @@ export async function createRouter(
             meta: { actionType: 'stream', taskId: taskId },
           }),
         );
-        const credentials = await httpAuth.credentials(req);
-        requestRedaction.redacter.add([(credentials as any).token]);
         const task = await taskBroker.get(taskId);
         if (task.secrets) {
           requestRedaction.redacter.add(collectTaskSecretValues(task.secrets));
@@ -1237,6 +1277,8 @@ export async function createRouter(
       let auditorEvent: AuditorServiceEvent | undefined;
 
       try {
+        const credentials = await httpAuth.credentials(req);
+        requestRedaction.redacter.add([(credentials as any).token]);
         auditorEvent = requestRedaction.protectAuditorEvent(
           await auditor?.createEvent({
             eventId: 'task',
@@ -1244,8 +1286,6 @@ export async function createRouter(
             meta: { actionType: 'events', taskId: taskId },
           }),
         );
-        const credentials = await httpAuth.credentials(req);
-        requestRedaction.redacter.add([(credentials as any).token]);
         const task = await taskBroker.get(taskId);
         if (task.secrets) {
           requestRedaction.redacter.add(collectTaskSecretValues(task.secrets));
@@ -1312,6 +1352,8 @@ export async function createRouter(
       let auditorEvent: AuditorServiceEvent | undefined;
 
       try {
+        const credentials = await httpAuth.credentials(req);
+        requestRedaction.redacter.add([(credentials as any).token]);
         auditorEvent = requestRedaction.protectAuditorEvent(
           await auditor?.createEvent({
             eventId: 'task',
@@ -1319,8 +1361,6 @@ export async function createRouter(
             meta: { actionType: 'dry-run' },
           }),
         );
-        const credentials = await httpAuth.credentials(req);
-        requestRedaction.redacter.add([(credentials as any).token]);
         await checkPermission({
           credentials,
           permissions: [taskCreatePermission, templateDryRunPermission],
@@ -1500,17 +1540,35 @@ export async function createRouter(
         requestRedaction.dispose();
       }
     })
-    .get('/v2/templating-extensions', async (_req, res) => {
-      res.status(200).json({
-        filters: {
-          ...extractFilterMetadata(createDefaultFilters({ integrations })),
-          ...extractFilterMetadata(additionalTemplateFilters),
-        },
-        globals: {
-          functions: extractGlobalFunctionMetadata(additionalTemplateGlobals),
-          values: extractGlobalValueMetadata(additionalTemplateGlobals),
-        },
+    .get('/v2/templating-extensions', async (req, res) => {
+      const requestRedaction = createRequestRedaction({
+        request: req,
+        systemSecrets,
       });
+
+      try {
+        const response = {
+          filters: {
+            ...extractFilterMetadata(createDefaultFilters({ integrations })),
+            ...extractFilterMetadata(additionalTemplateFilters),
+          },
+          globals: {
+            functions: extractGlobalFunctionMetadata(additionalTemplateGlobals),
+            values: extractGlobalValueMetadata(additionalTemplateGlobals),
+          },
+        };
+        res
+          .status(200)
+          .json(
+            requestRedaction.redacter.redactJson(
+              response as unknown as JsonValue,
+            ) as unknown as typeof response,
+          );
+      } catch (error) {
+        throw requestRedaction.redacter.redactError(error);
+      } finally {
+        requestRedaction.dispose();
+      }
     });
 
   const app = express();

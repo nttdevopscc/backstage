@@ -19,6 +19,7 @@ import { Config, ConfigReader } from '@backstage/config';
 import { loadConfigSchema } from '@backstage/config-loader';
 import { getPackages } from '@manypkg/get-packages';
 import { SystemSecretSource } from './SystemSecretSource';
+import { TASK_REDACTION_OVERFLOW } from './TaskRedacter';
 
 jest.mock('@manypkg/get-packages', () => ({ getPackages: jest.fn() }));
 jest.mock('@backstage/config-loader', () => {
@@ -112,6 +113,23 @@ describe('SystemSecretSource', () => {
     expect(Array.from(subscription.secrets)).toEqual(['initial-secret']);
     expect(Array.from(source.subscribe(() => {}).secrets)).toEqual([
       'rotated-secret',
+    ]);
+  });
+
+  it('fails closed when config secrets cannot be refreshed', async () => {
+    const fixture = await createFixture('initial-secret');
+    const source = new SystemSecretSource(fixture);
+    const listener = jest.fn();
+    source.subscribe(listener);
+    jest.spyOn(fixture.schema, 'process').mockImplementationOnce(() => {
+      throw new Error('refresh failed with rotated-secret');
+    });
+
+    expect(() => fixture.update('rotated-secret')).not.toThrow();
+
+    expect(listener).toHaveBeenCalledWith(new Set([TASK_REDACTION_OVERFLOW]));
+    expect(Array.from(source.subscribe(() => {}).secrets)).toEqual([
+      TASK_REDACTION_OVERFLOW,
     ]);
   });
 

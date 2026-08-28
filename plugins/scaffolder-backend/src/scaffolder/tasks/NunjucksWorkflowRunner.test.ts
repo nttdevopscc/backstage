@@ -3331,6 +3331,12 @@ describe('NunjucksWorkflowRunner', () => {
         logger,
         permissions: mockedPermissionApi,
         metrics: metricsServiceMock.mock(),
+        systemSecrets: {
+          subscribe: () => ({
+            secrets: new Set(),
+            unsubscribe() {},
+          }),
+        },
         additionalTemplateFilters: {
           keyedObject(input) {
             return typeof input === 'string' ? { [input]: 'value' } : {};

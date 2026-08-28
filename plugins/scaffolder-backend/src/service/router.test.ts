@@ -15,6 +15,7 @@
  */
 
 import { DatabaseManager } from '@backstage/backend-defaults/database';
+import { DefaultHttpAuthService } from '@backstage/backend-defaults/httpAuth';
 import { ConfigReader } from '@backstage/config';
 import { ConflictError } from '@backstage/errors';
 import express from 'express';
@@ -67,6 +68,7 @@ import {
 import { ActionsService } from '@backstage/backend-plugin-api/alpha';
 import fs from 'fs-extra';
 import { promises as nodeFs } from 'node:fs';
+import { SystemSecretSource } from '../scaffolder/tasks/SystemSecretSource';
 
 jest.mock('../scaffolder/tasks/SystemSecretSource', () => ({
   SystemSecretSource: {
@@ -330,7 +332,7 @@ describe('scaffolder router', () => {
     redaction.dispose();
   });
 
-  it('registers authorization credentials while preserving auditor authentication', () => {
+  it('registers and redacts authorization credentials for audit sinks', () => {
     const token = 'request-bearer-secret';
     const redaction = createRequestRedaction({
       request: {
@@ -345,10 +347,115 @@ describe('scaffolder router', () => {
       },
     });
 
-    expect(redaction.request.headers.authorization).toBe(`Bearer ${token}`);
+    expect(redaction.request.headers.authorization).toBe('***');
     expect(redaction.redacter.redactString(`auth failed for ${token}`)).toBe(
       'auth failed for ***',
     );
+    redaction.dispose();
+  });
+
+  it('preserves cached auditor authentication with redacted headers', async () => {
+    const token = 'request-bearer-secret';
+    const cachedCredentials = mockCredentials.user();
+    const auth = mockServices.auth.mock();
+    auth.authenticate.mockResolvedValue(cachedCredentials);
+    const httpAuth = DefaultHttpAuthService.create({
+      auth,
+      discovery: mockServices.discovery.mock(),
+      pluginId: 'scaffolder',
+    });
+    const originalRequest = {
+      body: {},
+      headers: { authorization: `Bearer ${token}` },
+    } as express.Request;
+    const redaction = createRequestRedaction({
+      request: originalRequest,
+      systemSecrets: {
+        subscribe: () => ({
+          secrets: new Set<string>(),
+          unsubscribe() {},
+        }),
+      },
+    });
+
+    await expect(httpAuth.credentials(originalRequest)).resolves.toBe(
+      cachedCredentials,
+    );
+    await expect(httpAuth.credentials(redaction.request)).resolves.toBe(
+      cachedCredentials,
+    );
+    expect(auth.authenticate).toHaveBeenCalledTimes(1);
+    expect(redaction.request.headers.authorization).toBe('***');
+    redaction.dispose();
+  });
+
+  it('redacts request metadata exposed to audit sinks', () => {
+    const secret = 'request-metadata-secret';
+    const requestWithMetadata = {
+      body: { secrets: { value: secret } },
+      headers: {
+        authorization: `Bearer ${secret}`,
+        'user-agent': secret,
+        'x-diagnostic': `detail=${secret}`,
+        [secret]: 'diagnostic',
+      },
+      rawHeaders: ['user-agent', secret],
+      originalUrl: `/v2/tasks?detail=${secret}`,
+      url: `/v2/tasks?detail=${secret}`,
+      query: { detail: secret },
+      params: { taskId: secret },
+      get(name: string) {
+        return (this as express.Request).headers[name.toLowerCase()];
+      },
+    } as unknown as express.Request;
+    const redaction = createRequestRedaction({
+      request: requestWithMetadata,
+      systemSecrets: {
+        subscribe: () => ({
+          secrets: new Set<string>(),
+          unsubscribe() {},
+        }),
+      },
+      secrets: { value: secret },
+    });
+
+    expect(redaction.request.get('user-agent')).toBe('***');
+    expect(redaction.request.headers.authorization).toBe('***');
+    expect(redaction.request.headers['x-diagnostic']).toBe('detail=***');
+    expect(redaction.request.headers).not.toHaveProperty(secret);
+    expect(redaction.request.headers).toHaveProperty('***', 'diagnostic');
+    expect(redaction.request.rawHeaders).toEqual(['user-agent', '***']);
+    expect(redaction.request.originalUrl).toBe('/v2/tasks?detail=***');
+    expect(redaction.request.url).toBe('/v2/tasks?detail=***');
+    expect(redaction.request.query).toEqual({ detail: '***' });
+    expect(redaction.request.params).toEqual({ taskId: '***' });
+    redaction.dispose();
+  });
+
+  it('applies newly learned system secrets to audit request metadata', () => {
+    const secret = 'rotated-request-metadata-secret';
+    let update: ((secrets: ReadonlySet<string>) => void) | undefined;
+    const redaction = createRequestRedaction({
+      request: {
+        body: {},
+        headers: { 'user-agent': secret },
+        originalUrl: `/v2/tasks?detail=${secret}`,
+        get(name: string) {
+          return (this as express.Request).headers[name.toLowerCase()];
+        },
+      } as express.Request,
+      systemSecrets: {
+        subscribe: listener => {
+          update = listener;
+          return { secrets: new Set(), unsubscribe() {} };
+        },
+      },
+    });
+
+    expect(redaction.request.get('user-agent')).toBe(secret);
+    update?.(new Set([secret]));
+    expect(redaction.request.get('user-agent')).toBe('***');
+    expect(redaction.request.originalUrl).toBe('/v2/tasks?detail=***');
     redaction.dispose();
   });
 
@@ -631,6 +738,34 @@ describe('scaffolder router', () => {
           nul: expect.any(Object),
         }),
       });
+    });
+
+    it('redacts system secrets from templating extension metadata', async () => {
+      const secret = 'templating-extension-system-secret';
+      jest.mocked(SystemSecretSource.create).mockResolvedValueOnce({
+        subscribe: () => ({
+          secrets: new Set([secret]),
+          unsubscribe() {},
+        }),
+        close() {},
+      } as unknown as SystemSecretSource);
+      const { router } = await createTestRouter({
+        additionalTemplateGlobals: [
+          createTemplateGlobalValue({
+            id: 'sensitive',
+            description: `description ${secret}`,
+            value: { nested: secret },
+          }),
+        ],
+      });
+
+      const response = await request(router)
+        .get('/v2/templating-extensions')
+        .send();
+
+      expect(response.status).toEqual(200);
+      expect(JSON.stringify(response.body)).not.toContain(secret);
+      expect(JSON.stringify(response.body)).toContain('***');
     });
   });
 

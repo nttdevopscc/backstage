@@ -22,6 +22,7 @@ import {
   loadConfigSchema,
 } from '@backstage/config-loader';
 import { getPackages } from '@manypkg/get-packages';
+import { TASK_REDACTION_OVERFLOW } from './TaskRedacter';
 
 type SecretListener = (secrets: ReadonlySet<string>) => void;
 
@@ -98,10 +99,14 @@ export class SystemSecretSource {
   }
 
   #refresh(): void {
-    this.#secrets = enumerateConfigSecrets({
-      config: this.#config,
-      schema: this.#schema,
-    });
+    try {
+      this.#secrets = enumerateConfigSecrets({
+        config: this.#config,
+        schema: this.#schema,
+      });
+    } catch {
+      this.#secrets = new Set([TASK_REDACTION_OVERFLOW]);
+    }
     for (const listener of this.#listeners) {
       listener(new Set(this.#secrets));
     }

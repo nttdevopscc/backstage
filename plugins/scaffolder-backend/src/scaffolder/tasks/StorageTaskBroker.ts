@@ -59,7 +59,7 @@ import {
   TaskState,
 } from './types';
 import { PermissionCriteria } from '@backstage/plugin-permission-common';
-import { TaskRedacter } from './TaskRedacter';
+import { TASK_REDACTION_OVERFLOW, TaskRedacter } from './TaskRedacter';
 import { collectTaskSecretValues } from './taskSecrets';
 import type { SystemSecretProvider } from './TaskRunContext';
 
@@ -635,30 +635,85 @@ export class StorageTaskBroker implements TaskBroker {
    * {@inheritdoc TaskBroker.vacuumTasks}
    */
   async vacuumTasks(options: { timeoutS: number }): Promise<void> {
-    const { tasks } = await this.storage.listStaleTasks(options);
+    const discoveryRedacter = new TaskRedacter();
+    const discoverySubscription = this.systemSecrets?.subscribe(secrets => {
+      discoveryRedacter.add(secrets);
+    });
+    if (discoverySubscription) {
+      discoveryRedacter.add(discoverySubscription.secrets);
+    }
+    let tasks: { taskId: string }[];
+    try {
+      ({ tasks } = await this.storage.listStaleTasks(options));
+    } catch (error) {
+      throw discoveryRedacter.redactError(error);
+    } finally {
+      discoverySubscription?.unsubscribe();
+    }
+
     await Promise.all(
       tasks.map(async task => {
-        const auditorEvent = await this.auditor?.createEvent({
-          eventId: 'task',
-          severityLevel: 'medium',
-          meta: {
-            actionType: 'stale-cancel',
-            taskId: task.taskId,
-          },
+        const redacter = new TaskRedacter();
+        const systemSubscription = this.systemSecrets?.subscribe(secrets => {
+          redacter.add(secrets);
         });
+        if (systemSubscription) {
+          redacter.add(systemSubscription.secrets);
+        }
+
         try {
-          await this.storage.completeTask({
-            taskId: task.taskId,
-            status: 'failed',
-            eventBody: {
-              message:
-                'The task was cancelled because the task worker lost connection to the task broker',
-            },
+          if (this.storage.getTaskRedactions) {
+            try {
+              redacter.add(
+                await this.storage.getTaskRedactions({ taskId: task.taskId }),
+              );
+            } catch {
+              redacter.add([TASK_REDACTION_OVERFLOW]);
+            }
+          } else {
+            const storedTask = await this.storage.getTask(task.taskId);
+            if (storedTask.secrets) {
+              redacter.add(collectTaskSecretValues(storedTask.secrets));
+            }
+            if (storedTask.spec.parameters) {
+              redacter.addJson(
+                storedTask.spec.parameters as unknown as JsonValue,
+              );
+            }
+          }
+
+          const auditorEvent = await this.auditor?.createEvent({
+            eventId: 'task',
+            severityLevel: 'medium',
+            meta: redacter.redactJson({
+              actionType: 'stale-cancel',
+              taskId: task.taskId,
+            }) as JsonObject,
           });
-          await auditorEvent?.success();
+
+          try {
+            await this.storage.completeTask({
+              taskId: task.taskId,
+              status: 'failed',
+              eventBody: {
+                message:
+                  'The task was cancelled because the task worker lost connection to the task broker',
+              },
+            });
+            await auditorEvent?.success();
+          } catch (error) {
+            const projectedError = redacter.redactError(error);
+            this.logger.warn(
+              redacter.redactString(
+                `Failed to cancel task '${task.taskId}', ${projectedError}`,
+              ),
+            );
+            await auditorEvent?.fail({ error: projectedError });
+          }
         } catch (error) {
-          this.logger.warn(`Failed to cancel task '${task.taskId}', ${error}`);
-          await auditorEvent?.fail({ error: error });
+          throw redacter.redactError(error);
+        } finally {
+          systemSubscription?.unsubscribe();
         }
       }),
     );
