@@ -23,6 +23,11 @@
 export { default } from './module';
 export * from './module';
 export {
+  catalogIngestionManagePermission,
+  catalogIngestionPermissions,
+  catalogIngestionReadPermission,
+} from './permissions';
+export {
   type EntityIteratorResult,
   type IncrementalEntityEventResult,
   type IncrementalEntityProvider,
