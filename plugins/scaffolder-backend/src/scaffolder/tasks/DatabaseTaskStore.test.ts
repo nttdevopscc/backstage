@@ -25,6 +25,7 @@ import { PermissionCriteria } from '@backstage/plugin-permission-common';
 import { TaskFilters } from '@backstage/plugin-scaffolder-node';
 import { TaskState } from './types';
 import { TASK_REDACTION_OVERFLOW } from './TaskRedacter';
+import { resolvePackagePath } from '@backstage/backend-plugin-api';
 
 const createStore = async (
   events?: EventsService,
@@ -78,6 +79,28 @@ describe('DatabaseTaskStore', () => {
     expect(client.schema.hasTable('tasks')).toBeTruthy();
     expect(client.schema.hasTable('task_events')).toBeTruthy();
     expect(client.schema.hasTable('task_redactions')).toBeTruthy();
+  });
+
+  it('fails closed when migrating redaction history for existing tasks', async () => {
+    const { manager } = await createStore();
+    const client = await manager.getClient();
+    const migrationsDir = resolvePackagePath(
+      '@backstage/plugin-scaffolder-backend',
+      'migrations',
+    );
+    await client.migrate.down({ directory: migrationsDir });
+    const taskId = '15d7e471-87d1-47b5-b03f-bfe9b7b95b83';
+    await client('tasks').insert({
+      id: taskId,
+      spec: '{}',
+      status: 'failed',
+    });
+
+    await client.migrate.latest({ directory: migrationsDir });
+
+    await expect(
+      client('task_redactions').where({ task_id: taskId }).first('values'),
+    ).resolves.toEqual({ values: JSON.stringify([TASK_REDACTION_OVERFLOW]) });
   });
 
   describe('learned redactions', () => {

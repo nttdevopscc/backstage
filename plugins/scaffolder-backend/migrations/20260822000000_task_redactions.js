@@ -34,6 +34,18 @@ exports.up = async function up(knex) {
       .notNullable()
       .comment('A JSON encoded array of sensitive values');
   });
+
+  // Historical tasks may have learned values that are no longer present in
+  // their task row. Preserve availability without claiming complete history by
+  // making their redaction state fail closed.
+  await knex('task_redactions').insert(
+    knex('tasks').select({
+      task_id: 'id',
+      values: knex.raw('?', [
+        JSON.stringify(['\0scaffolder-redaction-overflow\0']),
+      ]),
+    }),
+  );
 };
 
 /**

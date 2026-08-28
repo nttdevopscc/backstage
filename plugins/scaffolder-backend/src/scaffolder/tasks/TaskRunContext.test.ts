@@ -327,6 +327,27 @@ describe('TaskRunContext', () => {
     });
   });
 
+  it('redacts child logger metadata learned after child creation', async () => {
+    const system = createSystemSecrets([]);
+    const fixture = createTask();
+    const childLogger = mockServices.logger.mock();
+    const logger = mockServices.logger.mock({ child: () => childLogger });
+    const context = await TaskRunContext.create({
+      task: fixture.task,
+      logger,
+      systemSecrets: system.source,
+      environment: { parameters: {} },
+      loadEnvironment: async () => ({ parameters: {} }),
+    });
+
+    const child = context.logger.child({ detail: 'late-sensitive-value' });
+    context.registerSensitiveValue('late-sensitive-value');
+    child.info('safe');
+
+    expect(logger.child).toHaveBeenCalledWith({ detail: '***' });
+    expect(childLogger.info).toHaveBeenCalledWith('safe');
+  });
+
   it('sanitizes errors thrown by observable sinks', async () => {
     const system = createSystemSecrets([]);
     const fixture = createTask();
@@ -410,6 +431,31 @@ describe('TaskRunContext', () => {
     expect(
       fixture.appendTaskRedactions.mock.invocationCallOrder[0],
     ).toBeLessThan(fixture.updateCheckpoint.mock.invocationCallOrder[0]);
+  });
+
+  it('persists sensitive values supplied as a single-use iterable', async () => {
+    const system = createSystemSecrets([]);
+    const fixture = createTask();
+    const context = await TaskRunContext.create({
+      task: fixture.task,
+      logger: mockServices.logger.mock(),
+      systemSecrets: system.source,
+      environment: { parameters: {} },
+      loadEnvironment: async () => ({ parameters: {} }),
+    });
+    await context.flushRedactions({ requirePersistence: true });
+    fixture.appendTaskRedactions.mockClear();
+
+    context.addSensitiveValues(
+      (function* generatedSensitiveValues() {
+        yield 'generated-secret';
+      })(),
+    );
+    await context.flushRedactions({ requirePersistence: true });
+
+    expect(fixture.appendTaskRedactions).toHaveBeenCalledWith([
+      'generated-secret',
+    ]);
   });
 
   it('persists bounded fail-closed state after too many values are learned', async () => {

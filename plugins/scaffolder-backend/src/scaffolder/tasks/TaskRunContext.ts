@@ -80,7 +80,7 @@ function normalize(values: Iterable<string>): string[] {
 
 class RedactingLogger implements LoggerService {
   constructor(
-    private readonly logger: LoggerService,
+    private readonly getLogger: () => LoggerService,
     private readonly redacter: TaskRedacter,
     private readonly assertReady: () => void,
   ) {}
@@ -96,10 +96,10 @@ class RedactingLogger implements LoggerService {
     return this.redacter.redactJson(meta) as JsonObject;
   }
 
-  #write(write: () => void): void {
+  #write(write: (logger: LoggerService) => void): void {
     try {
       this.assertReady();
-      write();
+      write(this.getLogger());
     } catch (error) {
       throw this.redacter.redactError(error);
     }
@@ -107,44 +107,44 @@ class RedactingLogger implements LoggerService {
 
   error(message: string, meta?: JsonObject): void {
     const redactedMessage = this.redacter.redactString(message);
-    this.#write(() => {
+    this.#write(logger => {
       if (meta) {
-        this.logger.error(redactedMessage, this.#redactMeta(meta));
+        logger.error(redactedMessage, this.#redactMeta(meta));
       } else {
-        this.logger.error(redactedMessage);
+        logger.error(redactedMessage);
       }
     });
   }
 
   warn(message: string, meta?: JsonObject): void {
     const redactedMessage = this.redacter.redactString(message);
-    this.#write(() => {
+    this.#write(logger => {
       if (meta) {
-        this.logger.warn(redactedMessage, this.#redactMeta(meta));
+        logger.warn(redactedMessage, this.#redactMeta(meta));
       } else {
-        this.logger.warn(redactedMessage);
+        logger.warn(redactedMessage);
       }
     });
   }
 
   info(message: string, meta?: JsonObject): void {
     const redactedMessage = this.redacter.redactString(message);
-    this.#write(() => {
+    this.#write(logger => {
       if (meta) {
-        this.logger.info(redactedMessage, this.#redactMeta(meta));
+        logger.info(redactedMessage, this.#redactMeta(meta));
       } else {
-        this.logger.info(redactedMessage);
+        logger.info(redactedMessage);
       }
     });
   }
 
   debug(message: string, meta?: JsonObject): void {
     const redactedMessage = this.redacter.redactString(message);
-    this.#write(() => {
+    this.#write(logger => {
       if (meta) {
-        this.logger.debug(redactedMessage, this.#redactMeta(meta));
+        logger.debug(redactedMessage, this.#redactMeta(meta));
       } else {
-        this.logger.debug(redactedMessage);
+        logger.debug(redactedMessage);
       }
     });
   }
@@ -153,7 +153,8 @@ class RedactingLogger implements LoggerService {
     try {
       this.assertReady();
       return new RedactingLogger(
-        this.logger.child(this.redacter.redactJson(meta) as JsonObject),
+        () =>
+          this.getLogger().child(this.redacter.redactJson(meta) as JsonObject),
         this.redacter,
         this.assertReady,
       );
@@ -372,8 +373,10 @@ export class TaskRunContext {
     this.#delegate = options.task;
     this.#environment = options.environment ?? { parameters: {} };
     this.#loadEnvironment = options.loadEnvironment;
-    this.logger = new RedactingLogger(options.logger, this.redacter, () =>
-      this.assertReadyForSynchronousEgress(),
+    this.logger = new RedactingLogger(
+      () => options.logger,
+      this.redacter,
+      () => this.assertReadyForSynchronousEgress(),
     );
     this.task = new RedactingTaskContext(this, options.task);
     let taskSecrets: TaskSecrets | undefined;
@@ -439,8 +442,9 @@ export class TaskRunContext {
   }
 
   addSensitiveValues(values: Iterable<string>): void {
-    this.redacter.add(values);
-    this.#queuePersistence(values);
+    const collected = Array.from(values);
+    this.redacter.add(collected);
+    this.#queuePersistence(collected);
   }
 
   #failInitialization(): void {

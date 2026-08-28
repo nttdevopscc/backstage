@@ -1,5 +1,5 @@
 ---
-'@backstage/plugin-scaffolder-backend': major
+'@backstage/plugin-scaffolder-backend': minor
 ---
 
 Added task-scoped secret redaction across Scaffolder logs, events, errors, audit records, dry-run results, and task projections. Each execution attempt combines current system and environment secrets with task secrets and sensitive values learned during rendering or restored during recovery.

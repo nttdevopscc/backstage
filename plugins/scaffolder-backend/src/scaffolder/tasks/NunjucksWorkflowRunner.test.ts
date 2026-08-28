@@ -1199,7 +1199,9 @@ describe('NunjucksWorkflowRunner', () => {
         updateCheckpoint,
       };
 
-      await expect(runner.execute(task)).rejects.toThrow('checkpoint failed');
+      await expect(executeTask(runner, task)).rejects.toThrow(
+        'checkpoint failed',
+      );
       expect(updateCheckpoint).toHaveBeenCalledTimes(1);
       const checkpoint = updateCheckpoint.mock.calls[0][0];
       expect(checkpoint).toMatchObject({
@@ -1227,7 +1229,7 @@ describe('NunjucksWorkflowRunner', () => {
         jest.fn().mockRejectedValue(persistenceError),
       );
 
-      const error = await runner.execute(task).catch(cause => cause);
+      const error = await executeTask(runner, task).catch(cause => cause);
       expect(error).toMatchObject({
         name: 'AggregateError',
         message:
@@ -1314,7 +1316,7 @@ describe('NunjucksWorkflowRunner', () => {
 
       let thrownError: Error | undefined;
       try {
-        await runner.execute(task);
+        await executeTask(runner, task);
       } catch (error) {
         thrownError = error as Error;
       }
@@ -1364,7 +1366,7 @@ describe('NunjucksWorkflowRunner', () => {
 
       let thrownError: Error | undefined;
       try {
-        await runner.execute(task);
+        await executeTask(runner, task);
       } catch (error) {
         thrownError = error as Error;
       }
@@ -1404,7 +1406,7 @@ describe('NunjucksWorkflowRunner', () => {
 
       let thrownError: Error | undefined;
       try {
-        await runner.execute(task);
+        await executeTask(runner, task);
       } catch (error) {
         thrownError = error as Error;
       }
@@ -1455,6 +1457,53 @@ describe('NunjucksWorkflowRunner', () => {
         },
         { secret },
       );
+
+      await executeTask(metricsRunner, task);
+
+      expect(JSON.stringify(metricAttributes)).not.toContain(secret);
+      expect(JSON.stringify(metricAttributes)).toContain('***');
+    });
+
+    it('redacts metric attributes learned during action execution', async () => {
+      const secret = 'late-sensitive-value';
+      const metricAttributes: unknown[] = [];
+      const metrics = {
+        createCounter: () => ({
+          add: (_value: number, attributes: unknown) => {
+            metricAttributes.push(attributes);
+          },
+        }),
+        createHistogram: () => ({
+          record: (_value: number, attributes: unknown) => {
+            metricAttributes.push(attributes);
+          },
+        }),
+      } as unknown as MetricsService;
+      actionRegistry.register(
+        createTemplateAction({
+          id: 'register-metric-secret',
+          handler: async ctx => ctx.registerSensitiveValue(secret),
+        }),
+      );
+      const metricsRunner = new NunjucksWorkflowRunner({
+        actionRegistry,
+        integrations,
+        workingDirectory: mockDir.path,
+        logger,
+        permissions: mockedPermissionApi,
+        metrics,
+      });
+      const task = createMockTaskWithSpec({
+        steps: [
+          {
+            id: 'test',
+            name: secret,
+            action: 'register-metric-secret',
+          },
+        ],
+        templateInfo: { entityRef: secret },
+        user: { ref: secret },
+      });
 
       await executeTask(metricsRunner, task);
 
@@ -1647,7 +1696,7 @@ describe('NunjucksWorkflowRunner', () => {
         { AWS_ACCESS_KEY: 'task-secret-value' },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expectTaskLog('info: ***');
     });
@@ -1678,7 +1727,7 @@ describe('NunjucksWorkflowRunner', () => {
         { token: 'task-a-secret' },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expectTaskLog('info: ***');
       expect(JSON.stringify(fakeTaskLog.mock.calls)).not.toContain(
@@ -1705,7 +1754,7 @@ describe('NunjucksWorkflowRunner', () => {
         { token: 'skip-secret' },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expectTaskLog('info: Skipping step each: {"key":"0","value":"***"}');
       expect(JSON.stringify(fakeTaskLog.mock.calls)).not.toContain(
@@ -1743,7 +1792,7 @@ describe('NunjucksWorkflowRunner', () => {
         { token: 'key-secret' },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expectTaskLog('info: Running step each: {"key":"***","value":"value"}');
       expect(JSON.stringify(fakeTaskLog.mock.calls)).not.toContain(
@@ -2376,7 +2425,7 @@ describe('NunjucksWorkflowRunner', () => {
         ],
       });
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expectTaskLog('info: Running step each: {"key":"0","value":"***"}');
       expectTaskLog('info: Skipping step each: {"key":"0","value":"***"}');
@@ -3217,7 +3266,7 @@ describe('NunjucksWorkflowRunner', () => {
 
       let thrownError: Error | undefined;
       try {
-        await runner.execute(task);
+        await executeTask(runner, task);
       } catch (error) {
         thrownError = error as Error;
       }
@@ -3253,7 +3302,7 @@ describe('NunjucksWorkflowRunner', () => {
 
       let thrownError: Error | undefined;
       try {
-        await runner.execute(task);
+        await executeTask(runner, task);
       } catch (error) {
         thrownError = error as Error;
       }
@@ -3345,7 +3394,7 @@ describe('NunjucksWorkflowRunner', () => {
         { token: 'sensitive-token-value' },
       );
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       expect(fakeActionHandler).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -3472,7 +3521,7 @@ describe('NunjucksWorkflowRunner', () => {
           ],
         });
 
-        const result = runner.execute(task).then(
+        const result = executeTask(runner, task).then(
           () => true,
           error => {
             if (error?.name !== 'NotAllowedError') {
@@ -3512,7 +3561,7 @@ describe('NunjucksWorkflowRunner', () => {
         ],
       });
 
-      await runner.execute(task);
+      await executeTask(runner, task);
 
       for (const conditions of [
         {
@@ -3565,7 +3614,7 @@ describe('NunjucksWorkflowRunner', () => {
           },
         ]);
 
-        await runner.execute(task);
+        await executeTask(runner, task);
       }
 
       expect(fakeActionHandler).toHaveBeenCalledTimes(3);

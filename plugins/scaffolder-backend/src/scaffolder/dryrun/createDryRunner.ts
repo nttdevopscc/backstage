@@ -188,12 +188,7 @@ export function createDryRunner(options: TemplateTesterCreateOptions) {
         systemSecrets: options.systemSecrets,
         loadEnvironment: () => workflowRunner.getEnvironmentConfig(),
       });
-      let result;
-      try {
-        result = await workflowRunner.execute(runContext);
-      } catch (error) {
-        throw runContext.redacter.redactError(error);
-      }
+      const result = await workflowRunner.execute(runContext);
       await runContext.waitUntilReady();
 
       if (!extraction.promise) {
@@ -210,6 +205,8 @@ export function createDryRunner(options: TemplateTesterCreateOptions) {
         directoryContents,
         output: runContext.redacter.redactJson(result.output) as JsonObject,
       };
+    } catch (error) {
+      throw runContext ? runContext.redacter.redactError(error) : error;
     } finally {
       try {
         await runContext?.dispose();

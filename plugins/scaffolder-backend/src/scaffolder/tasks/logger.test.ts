@@ -106,12 +106,12 @@ describe('WinstonLogger', () => {
         });
       });
 
-      it('should preserve diagnostics for non-Error throws', () => {
+      it('should describe non-Error throws without stringifying values', () => {
         const { redactError } = WinstonLogger.redacter();
 
         expect(redactError(42)).toMatchObject({
           name: 'Error',
-          message: "unknown error '42'",
+          message: 'Task failed with thrown value of type number',
         });
       });
 

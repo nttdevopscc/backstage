@@ -23,7 +23,6 @@ import Transport, { TransportStreamOptions } from 'winston-transport';
 import { Logger, format, createLogger, transports } from 'winston';
 import { LEVEL, MESSAGE, SPLAT } from 'triple-beam';
 import { TaskContext } from '@backstage/plugin-scaffolder-node';
-import type { ErrorLike } from '@backstage/errors';
 import _ from 'lodash';
 import { TaskRedacter } from './TaskRedacter';
 
@@ -117,7 +116,7 @@ export class WinstonLogger implements RootLoggerService {
     format: Format;
     add: (redactions: Iterable<string>) => void;
     redact: (value: string) => string;
-    redactError: (error: unknown) => ErrorLike;
+    redactError: (error: unknown) => Error;
   };
   static redacter(redacter: TaskRedacter): Format;
   static redacter(redacter?: TaskRedacter):
@@ -126,7 +125,7 @@ export class WinstonLogger implements RootLoggerService {
         format: Format;
         add: (redactions: Iterable<string>) => void;
         redact: (value: string) => string;
-        redactError: (error: unknown) => ErrorLike;
+        redactError: (error: unknown) => Error;
       } {
     const taskRedacter = redacter ?? new TaskRedacter();
     const formatter = format((obj: TransformableInfo) => {
@@ -221,7 +220,7 @@ export class WinstonLogger implements RootLoggerService {
     return this.#redacter.redactString(value);
   }
 
-  redactError(error: unknown): ErrorLike {
+  redactError(error: unknown): Error {
     return this.#redacter.redactError(error);
   }
 }

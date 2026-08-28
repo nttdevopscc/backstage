@@ -66,6 +66,7 @@ import {
 } from '@backstage/backend-test-utils/alpha';
 import { ActionsService } from '@backstage/backend-plugin-api/alpha';
 import fs from 'fs-extra';
+import { promises as nodeFs } from 'node:fs';
 
 jest.mock('../scaffolder/tasks/SystemSecretSource', () => ({
   SystemSecretSource: {
@@ -2115,6 +2116,62 @@ data: {"id":1,"taskId":"a-random-id","type":"completion","createdAt":"","body":{
       expect(file).toBeDefined();
       const content = Buffer.from(file.base64Content, 'base64');
       expect(content.toString('utf8')).toBe('content=***');
+    });
+
+    it('redacts sensitive values learned before post-execution failures', async () => {
+      const secret = 'late-dry-run-secret';
+      const action = createTemplateAction({
+        id: 'test:late-redaction-failure',
+        supportsDryRun: true,
+        async handler(ctx) {
+          ctx.registerSensitiveValue(secret);
+          await fs.writeFile(`${ctx.workspacePath}/generated.txt`, 'content');
+        },
+      });
+      const auditor = mockServices.auditor.mock();
+      const auditEvent = { success: jest.fn(), fail: jest.fn() };
+      auditor.createEvent.mockResolvedValue(auditEvent);
+      const template = generateMockTemplate({
+        steps: [
+          {
+            id: 'test',
+            name: 'test',
+            action: action.id,
+          },
+        ],
+      });
+      const { unwrappedRouter: router } = await createTestRouter({
+        actions: [action],
+        auditor,
+      });
+      const readFile = jest
+        .spyOn(nodeFs, 'readFile')
+        .mockRejectedValueOnce(new Error(`extraction failed with ${secret}`));
+
+      try {
+        const response = await request(router)
+          .post('/v2/dry-run')
+          .set('Authorization', `Bearer ${mockCredentials.user.token()}`)
+          .send({
+            template,
+            values: {
+              requiredParameter1: 'required-value-1',
+              requiredParameter2: 'required-value-2',
+            },
+            directoryContents: [],
+          });
+
+        expect(response.status).toBe(500);
+        expect(JSON.stringify(response.body)).not.toContain(secret);
+        expect(auditEvent.fail).toHaveBeenCalledWith({
+          error: expect.objectContaining({
+            message: 'extraction failed with ***',
+          }),
+          meta: undefined,
+        });
+      } finally {
+        readFile.mockRestore();
+      }
     });
 
     it('should get user entity', async () => {

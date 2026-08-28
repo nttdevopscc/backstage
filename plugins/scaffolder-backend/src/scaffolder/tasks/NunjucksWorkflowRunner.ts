@@ -197,17 +197,23 @@ function collectSecretRedactions(
       withoutSecrets && typeof withoutSecrets === 'object'
         ? (withoutSecrets as Record<string, unknown>)
         : {};
+    const otherEntries = Object.entries(other);
     const sourceObject =
       source && typeof source === 'object' && !Array.isArray(source)
         ? (source as Record<string, unknown>)
         : {};
     return Object.entries(withSecrets as Record<string, unknown>).flatMap(
-      ([key, val]) => [
-        ...(Object.hasOwn(other, key) || Object.hasOwn(sourceObject, key)
-          ? []
-          : [key]),
-        ...collectSecretRedactions(val, other[key], sourceObject[key]),
-      ],
+      ([key, val], index) => {
+        const otherEntry = Object.hasOwn(other, key)
+          ? ([key, other[key]] as const)
+          : otherEntries[index];
+        return [
+          ...(Object.hasOwn(sourceObject, key) || otherEntry?.[0] === key
+            ? []
+            : [key]),
+          ...collectSecretRedactions(val, otherEntry?.[1], sourceObject[key]),
+        ];
+      },
     );
   }
   return [];
@@ -525,22 +531,37 @@ export class NunjucksWorkflowRunner implements WorkflowRunner {
         );
       }
 
-      const eachWithoutSecrets =
+      const eachWithoutSecretsEntries =
         resolvedEachWithoutSecrets !== null &&
         typeof resolvedEachWithoutSecrets === 'object'
           ? Object.entries(resolvedEachWithoutSecrets)
           : [];
       const iterations = (
         resolvedEach
-          ? Object.entries(resolvedEach).map(([key, value], index) => ({
-              each: { key, value },
-              eachWithoutSecrets: eachWithoutSecrets[index]
-                ? {
-                    key: eachWithoutSecrets[index][0],
-                    value: eachWithoutSecrets[index][1],
-                  }
-                : undefined,
-            }))
+          ? Object.entries(resolvedEach).map(([key, value], index) => {
+              let eachWithoutSecrets: [string, JsonValue] | undefined =
+                eachWithoutSecretsEntries[index];
+              if (
+                Array.isArray(resolvedEach) &&
+                Array.isArray(resolvedEachWithoutSecrets)
+              ) {
+                eachWithoutSecrets = Object.hasOwn(
+                  resolvedEachWithoutSecrets,
+                  key,
+                )
+                  ? [key, resolvedEachWithoutSecrets[Number(key)]]
+                  : undefined;
+              }
+              return {
+                each: { key, value },
+                eachWithoutSecrets: eachWithoutSecrets
+                  ? {
+                      key: eachWithoutSecrets[0],
+                      value: eachWithoutSecrets[1],
+                    }
+                  : undefined,
+              };
+            })
           : [{}]
       ).map(i => {
         const preparedFullContext =
@@ -1026,14 +1047,17 @@ function scaffoldingTracker(metrics: MetricsService) {
 
   async function taskStart(task: TaskContext, redacter: TaskRedacter) {
     await task.emitLog(`Starting up task with ${task.spec.steps.length} steps`);
-    const template = redacter.redactString(
-      task.spec.templateInfo?.entityRef || '',
-    );
+    const template = task.spec.templateInfo?.entityRef || '';
 
     const startTime = process.hrtime();
-    const taskTimer = promTaskDuration.startTimer({
-      template,
-    });
+    const taskTimer = promTaskDuration.startTimer();
+
+    function labels(result: string) {
+      return {
+        template: redacter.redactString(template),
+        result,
+      };
+    }
 
     function endTime() {
       const delta = process.hrtime(startTime);
@@ -1051,16 +1075,14 @@ function scaffoldingTracker(metrics: MetricsService) {
     }
 
     async function markSuccessful() {
-      promTaskCount.inc({
-        template,
-        result: 'ok',
-      });
-      taskTimer({ result: 'ok' });
+      const attributes = labels('ok');
+      promTaskCount.inc(attributes);
+      taskTimer({ template: attributes.template, result: attributes.result });
 
-      taskCount.add(1, { template, result: 'ok' });
+      taskCount.add(1, attributes);
       taskDuration.record(endTime(), {
-        template,
-        result: 'ok',
+        template: attributes.template,
+        result: attributes.result,
       });
     }
 
@@ -1069,16 +1091,14 @@ function scaffoldingTracker(metrics: MetricsService) {
         stepId: step.id,
         status: 'failed',
       });
-      promTaskCount.inc({
-        template,
-        result: 'failed',
-      });
-      taskTimer({ result: 'failed' });
+      const attributes = labels('failed');
+      promTaskCount.inc(attributes);
+      taskTimer({ template: attributes.template, result: attributes.result });
 
-      taskCount.add(1, { template, result: 'failed' });
+      taskCount.add(1, attributes);
       taskDuration.record(endTime(), {
-        template,
-        result: 'failed',
+        template: attributes.template,
+        result: attributes.result,
       });
     }
 
@@ -1087,16 +1107,14 @@ function scaffoldingTracker(metrics: MetricsService) {
         stepId: step.id,
         status: 'cancelled',
       });
-      promTaskCount.inc({
-        template,
-        result: 'cancelled',
-      });
-      taskTimer({ result: 'cancelled' });
+      const attributes = labels('cancelled');
+      promTaskCount.inc(attributes);
+      taskTimer({ template: attributes.template, result: attributes.result });
 
-      taskCount.add(1, { template, result: 'cancelled' });
+      taskCount.add(1, attributes);
       taskDuration.record(endTime(), {
-        template,
-        result: 'cancelled',
+        template: attributes.template,
+        result: attributes.result,
       });
     }
 
@@ -1117,16 +1135,19 @@ function scaffoldingTracker(metrics: MetricsService) {
       stepId: step.id,
       status: 'processing',
     });
-    const template = redacter.redactString(
-      task.spec.templateInfo?.entityRef || '',
-    );
-    const stepName = redacter.redactString(step.name);
+    const template = task.spec.templateInfo?.entityRef || '';
+    const stepName = step.name;
 
     const startTime = process.hrtime();
-    const stepTimer = promStepDuration.startTimer({
-      template,
-      step: stepName,
-    });
+    const stepTimer = promStepDuration.startTimer();
+
+    function labels(result: string) {
+      return {
+        template: redacter.redactString(template),
+        step: redacter.redactString(stepName),
+        result,
+      };
+    }
 
     function endTime() {
       const delta = process.hrtime(startTime);
@@ -1138,51 +1159,30 @@ function scaffoldingTracker(metrics: MetricsService) {
         stepId: step.id,
         status: 'completed',
       });
-      promStepCount.inc({
-        template,
-        step: stepName,
-        result: 'ok',
-      });
-      stepTimer({ result: 'ok' });
+      const attributes = labels('ok');
+      promStepCount.inc(attributes);
+      stepTimer(attributes);
 
-      stepCount.add(1, { template, step: stepName, result: 'ok' });
-      stepDuration.record(endTime(), {
-        template,
-        step: stepName,
-        result: 'ok',
-      });
+      stepCount.add(1, attributes);
+      stepDuration.record(endTime(), attributes);
     }
 
     async function markCancelled() {
-      promStepCount.inc({
-        template,
-        step: stepName,
-        result: 'cancelled',
-      });
-      stepTimer({ result: 'cancelled' });
+      const attributes = labels('cancelled');
+      promStepCount.inc(attributes);
+      stepTimer(attributes);
 
-      stepCount.add(1, { template, step: stepName, result: 'cancelled' });
-      stepDuration.record(endTime(), {
-        template,
-        step: stepName,
-        result: 'cancelled',
-      });
+      stepCount.add(1, attributes);
+      stepDuration.record(endTime(), attributes);
     }
 
     async function markFailed() {
-      promStepCount.inc({
-        template,
-        step: stepName,
-        result: 'failed',
-      });
-      stepTimer({ result: 'failed' });
+      const attributes = labels('failed');
+      promStepCount.inc(attributes);
+      stepTimer(attributes);
 
-      stepCount.add(1, { template, step: stepName, result: 'failed' });
-      stepDuration.record(endTime(), {
-        template,
-        step: stepName,
-        result: 'failed',
-      });
+      stepCount.add(1, attributes);
+      stepDuration.record(endTime(), attributes);
     }
 
     async function skipFalsy() {
@@ -1190,14 +1190,11 @@ function scaffoldingTracker(metrics: MetricsService) {
         `Skipping step ${step.id} because its if condition was false`,
         { stepId: step.id, status: 'skipped' },
       );
-      stepTimer({ result: 'skipped' });
+      const attributes = labels('skipped');
+      stepTimer(attributes);
 
-      stepCount.add(1, { template, step: stepName, result: 'skipped' });
-      stepDuration.record(endTime(), {
-        template,
-        step: stepName,
-        result: 'skipped',
-      });
+      stepCount.add(1, attributes);
+      stepDuration.record(endTime(), attributes);
     }
 
     return {
