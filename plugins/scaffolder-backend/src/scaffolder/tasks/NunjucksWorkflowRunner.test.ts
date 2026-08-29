@@ -316,7 +316,7 @@ describe('NunjucksWorkflowRunner', () => {
       user: { ref: 'user:default/example' },
     });
 
-    await runner.execute(task);
+    await executeTask(runner, task);
 
     expect(register.getSingleMetric('scaffolder_task_count')).toMatchObject({
       labelNames: ['template', 'result'],
@@ -1423,7 +1423,7 @@ describe('NunjucksWorkflowRunner', () => {
     it('redacts task and step metric attributes', async () => {
       const secret = 'metrics-secret-value';
       const metricAttributes: unknown[] = [];
-      const metrics = {
+      const testMetrics = {
         createCounter: () => ({
           add: (_value: number, attributes: unknown) => {
             metricAttributes.push(attributes);
@@ -1441,7 +1441,7 @@ describe('NunjucksWorkflowRunner', () => {
         workingDirectory: mockDir.path,
         logger,
         permissions: mockedPermissionApi,
-        metrics,
+        metrics: testMetrics,
       });
       const task = createMockTaskWithSpec(
         {
@@ -1467,7 +1467,7 @@ describe('NunjucksWorkflowRunner', () => {
     it('redacts metric attributes learned during action execution', async () => {
       const secret = 'late-sensitive-value';
       const metricAttributes: unknown[] = [];
-      const metrics = {
+      const testMetrics = {
         createCounter: () => ({
           add: (_value: number, attributes: unknown) => {
             metricAttributes.push(attributes);
@@ -1491,7 +1491,7 @@ describe('NunjucksWorkflowRunner', () => {
         workingDirectory: mockDir.path,
         logger,
         permissions: mockedPermissionApi,
-        metrics,
+        metrics: testMetrics,
       });
       const task = createMockTaskWithSpec({
         steps: [
