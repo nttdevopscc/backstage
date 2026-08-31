@@ -1,5 +1,12 @@
 # @backstage/backend-test-utils
 
+## 1.11.7-next.0
+
+### Patch Changes
+
+- Updated dependencies
+  - @backstage/backend-defaults@0.17.9-next.0
+
 ## 1.11.6
 
 ### Patch Changes

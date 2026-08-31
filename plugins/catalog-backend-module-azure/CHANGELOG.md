@@ -1,5 +1,14 @@
 # @backstage/plugin-catalog-backend-module-azure
 
+## 0.3.22-next.0
+
+### Patch Changes
+
+- 8b3c83e: Improved handling of Azure Blob Storage blob names when creating catalog locations.
+- Updated dependencies
+  - @backstage/integration@2.1.2-next.0
+  - @backstage/plugin-catalog-node@2.2.5-next.0
+
 ## 0.3.20
 
 ### Patch Changes

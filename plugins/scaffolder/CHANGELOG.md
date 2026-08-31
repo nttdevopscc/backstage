@@ -1,5 +1,18 @@
 # @backstage/plugin-scaffolder
 
+## 1.39.0-next.1
+
+### Patch Changes
+
+- Updated dependencies
+  - @backstage/plugin-scaffolder-common@2.3.0-next.1
+  - @backstage/plugin-scaffolder-react@2.1.0-next.1
+  - @backstage/integration@2.1.2-next.0
+  - @backstage/ui@0.18.0-next.1
+  - @backstage/integration-react@1.2.22-next.0
+  - @backstage/core-components@0.18.14-next.1
+  - @backstage/plugin-catalog-react@3.2.3-next.1
+
 ## 1.39.0-next.0
 
 ### Minor Changes

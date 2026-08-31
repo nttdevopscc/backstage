@@ -1,5 +1,13 @@
 # @backstage/frontend-app-api
 
+## 0.16.8-next.1
+
+### Patch Changes
+
+- 52022b9: Fixed `app.extensions` shorthand and `disabled` field to accept boolean-ish strings (`'true'`/`'false'`), so environment variable substitution can be used to toggle extensions, e.g. `${CATALOG_OVERVIEW_ENABLED}`.
+- Updated dependencies
+  - @backstage/core-app-api@1.20.5-next.1
+
 ## 0.16.8-next.0
 
 ### Patch Changes

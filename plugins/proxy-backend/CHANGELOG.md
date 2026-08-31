@@ -1,5 +1,11 @@
 # @backstage/plugin-proxy-backend
 
+## 0.6.18-next.0
+
+### Patch Changes
+
+- 42580a2: Improved request path handling in the proxy-backend.
+
 ## 0.6.16
 
 ### Patch Changes

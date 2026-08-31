@@ -1,5 +1,12 @@
 # @backstage/integration-react
 
+## 1.2.22-next.0
+
+### Patch Changes
+
+- Updated dependencies
+  - @backstage/integration@2.1.2-next.0
+
 ## 1.2.21
 
 ### Patch Changes

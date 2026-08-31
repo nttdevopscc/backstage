@@ -1,5 +1,13 @@
 # @backstage/plugin-catalog-backend-module-gitlab-org
 
+## 0.2.25-next.1
+
+### Patch Changes
+
+- Updated dependencies
+  - @backstage/plugin-catalog-backend-module-gitlab@0.8.8-next.1
+  - @backstage/plugin-catalog-node@2.2.5-next.0
+
 ## 0.2.25-next.0
 
 ### Patch Changes
