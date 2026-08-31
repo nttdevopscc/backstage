@@ -1,5 +1,15 @@
 # @backstage/plugin-catalog-import
 
+## 0.13.18-next.1
+
+### Patch Changes
+
+- Updated dependencies
+  - @backstage/integration@2.1.2-next.0
+  - @backstage/integration-react@1.2.22-next.0
+  - @backstage/core-components@0.18.14-next.1
+  - @backstage/plugin-catalog-react@3.2.3-next.1
+
 ## 0.13.17-next.0
 
 ### Patch Changes

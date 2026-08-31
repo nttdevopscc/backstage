@@ -1,5 +1,16 @@
 # @backstage/plugin-techdocs-addons-test-utils
 
+## 2.0.9-next.1
+
+### Patch Changes
+
+- Updated dependencies
+  - @backstage/plugin-techdocs@1.18.1-next.1
+  - @backstage/integration-react@1.2.22-next.0
+  - @backstage/core-app-api@1.20.5-next.1
+  - @backstage/plugin-catalog@2.0.9-next.1
+  - @backstage/plugin-catalog-react@3.2.3-next.1
+
 ## 2.0.9-next.0
 
 ### Patch Changes

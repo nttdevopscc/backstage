@@ -1,5 +1,20 @@
 # @backstage/plugin-techdocs-backend
 
+## 2.3.0-next.0
+
+### Minor Changes
+
+- ee97130: Added support for `techdocs.generator.pullOptions` when pulling the TechDocs generator Docker image from private registries that require authentication.
+
+### Patch Changes
+
+- 932986c: Improve validation of TechDocs static content paths.
+- 1b0e277: Improved path validation for TechDocs content serving.
+- Updated dependencies
+  - @backstage/plugin-techdocs-node@1.16.0-next.0
+  - @backstage/integration@2.1.2-next.0
+  - @backstage/plugin-catalog-node@2.2.5-next.0
+
 ## 2.2.3
 
 ### Patch Changes

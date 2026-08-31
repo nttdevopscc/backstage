@@ -1,5 +1,15 @@
 # @backstage/plugin-catalog-backend-module-gitlab
 
+## 0.8.8-next.1
+
+### Patch Changes
+
+- b7db066: Fixed a scope validation issue in GitLab organization discovery.
+- Updated dependencies
+  - @backstage/backend-defaults@0.17.9-next.0
+  - @backstage/integration@2.1.2-next.0
+  - @backstage/plugin-catalog-node@2.2.5-next.0
+
 ## 0.8.7-next.0
 
 ### Patch Changes

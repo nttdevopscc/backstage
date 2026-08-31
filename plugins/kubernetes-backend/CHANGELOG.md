@@ -1,5 +1,14 @@
 # @backstage/plugin-kubernetes-backend
 
+## 0.21.11-next.1
+
+### Patch Changes
+
+- 1d7b704: Reject unsupported service account authentication in catalog-provided cluster definitions.
+- 28bdf75: Improved handling of Kubernetes resource response data.
+- Updated dependencies
+  - @backstage/plugin-catalog-node@2.2.5-next.0
+
 ## 0.21.10-next.0
 
 ### Patch Changes

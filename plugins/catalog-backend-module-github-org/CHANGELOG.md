@@ -1,5 +1,13 @@
 # @backstage/plugin-catalog-backend-module-github-org
 
+## 0.3.26-next.0
+
+### Patch Changes
+
+- Updated dependencies
+  - @backstage/plugin-catalog-backend-module-github@0.14.0-next.0
+  - @backstage/plugin-catalog-node@2.2.5-next.0
+
 ## 0.3.25
 
 ### Patch Changes
