@@ -27,6 +27,7 @@ import {
   IncrementalEntityProvider,
   IncrementalEntityProviderOptions,
 } from '../types';
+import { catalogIngestionPermissions } from '../permissions';
 
 /**
  * @public
@@ -110,6 +111,9 @@ export const catalogModuleIncrementalIngestionEntityProvider =
           scheduler: coreServices.scheduler,
           events: eventsServiceRef,
           metrics: metricsServiceRef,
+          permissions: coreServices.permissions,
+          permissionsRegistry: coreServices.permissionsRegistry,
+          httpAuth: coreServices.httpAuth,
         },
         async init({
           catalog,
@@ -120,6 +124,9 @@ export const catalogModuleIncrementalIngestionEntityProvider =
           scheduler,
           events,
           metrics,
+          permissions,
+          permissionsRegistry,
+          httpAuth,
         }) {
           const client = await database.getClient();
 
@@ -130,7 +137,11 @@ export const catalogModuleIncrementalIngestionEntityProvider =
             scheduler,
             events,
             metrics,
+            permissions,
+            httpAuth,
           });
+
+          permissionsRegistry.addPermissions(catalogIngestionPermissions);
 
           for (const entry of addedProviders) {
             const wrapped = providers.wrap(entry.provider, entry.options);

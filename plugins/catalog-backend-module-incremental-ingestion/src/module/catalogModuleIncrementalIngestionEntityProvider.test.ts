@@ -17,6 +17,7 @@
 import { createBackendModule } from '@backstage/backend-plugin-api';
 import { mockServices, startTestBackend } from '@backstage/backend-test-utils';
 import { catalogProcessingExtensionPoint } from '@backstage/plugin-catalog-node';
+import { AuthorizeResult } from '@backstage/plugin-permission-common';
 import { IncrementalEntityProvider } from '../types';
 import {
   catalogModuleIncrementalIngestionEntityProvider,
@@ -38,6 +39,7 @@ describe('catalogModuleIncrementalIngestionEntityProvider', () => {
     const addEntityProvider = jest.fn();
 
     const httpRouterMock = mockServices.httpRouter.mock();
+    const permissionsRegistry = mockServices.permissionsRegistry.mock();
 
     await startTestBackend({
       extensionPoints: [
@@ -45,6 +47,9 @@ describe('catalogModuleIncrementalIngestionEntityProvider', () => {
       ],
       features: [
         httpRouterMock.factory,
+        mockServices.httpAuth.factory(),
+        mockServices.permissions.factory({ result: AuthorizeResult.ALLOW }),
+        permissionsRegistry.factory,
         catalogModuleIncrementalIngestionEntityProvider,
         createBackendModule({
           pluginId: 'catalog',
@@ -72,5 +77,9 @@ describe('catalogModuleIncrementalIngestionEntityProvider', () => {
     expect(addEntityProvider.mock.calls[0][0].getProviderName()).toBe(
       'provider1',
     );
+    expect(permissionsRegistry.addPermissions).toHaveBeenCalledWith([
+      expect.objectContaining({ name: 'catalog.ingestion.read' }),
+      expect.objectContaining({ name: 'catalog.ingestion.manage' }),
+    ]);
   });
 });

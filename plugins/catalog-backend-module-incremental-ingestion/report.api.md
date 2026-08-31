@@ -4,10 +4,20 @@
 
 ```ts
 import { BackendFeature } from '@backstage/backend-plugin-api';
+import { BasicPermission } from '@backstage/plugin-permission-common';
 import type { DeferredEntity } from '@backstage/plugin-catalog-node';
 import { EventParams } from '@backstage/plugin-events-node';
 import { ExtensionPoint } from '@backstage/backend-plugin-api';
 import { HumanDuration } from '@backstage/types';
+
+// @public
+export const catalogIngestionManagePermission: BasicPermission;
+
+// @public
+export const catalogIngestionPermissions: BasicPermission[];
+
+// @public
+export const catalogIngestionReadPermission: BasicPermission;
 
 // @public
 const catalogModuleIncrementalIngestionEntityProvider: BackendFeature;
