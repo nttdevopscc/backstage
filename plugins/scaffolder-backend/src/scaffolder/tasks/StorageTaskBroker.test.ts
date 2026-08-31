@@ -73,6 +73,29 @@ describe('StorageTaskBroker', () => {
     );
   });
 
+  it('does not advertise workspace persistence when it is disabled', async () => {
+    const isolatedStorage = await createStore();
+    const customStorage = new Proxy(isolatedStorage, {
+      get(target, property, receiver) {
+        if (
+          property === 'getTaskRedactions' ||
+          property === 'appendTaskRedactions'
+        ) {
+          return undefined;
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const broker = new StorageTaskBroker(customStorage, logger);
+
+    await broker.dispatch(emptyTaskSpec);
+    const task = await broker.claim();
+
+    expect(task.serializeWorkspace).toBeUndefined();
+    await task.complete('completed');
+  });
+
   it('rejects an unavailable workspace provider before claiming tasks', async () => {
     const isolatedStorage = await createStore();
     const { taskId } = await isolatedStorage.createTask(emptyTaskSpec);
@@ -144,6 +167,95 @@ describe('StorageTaskBroker', () => {
 
     expect(task.secrets).toEqual({ ...fakeSecrets });
   }, 10000);
+
+  it('omits secrets and recovery state from public task projections', async () => {
+    const broker = new StorageTaskBroker(storage, logger);
+    const { taskId } = await broker.dispatch({
+      spec: {
+        steps: [],
+        parameters: { duplicatedSecret: fakeSecrets.backstageToken },
+      } as unknown as TaskSpec,
+      secrets: fakeSecrets,
+    });
+    await storage.saveTaskState({
+      taskId,
+      state: { checkpoints: { secret: { value: 'secret' } } },
+    });
+    const task = await broker.claim();
+
+    const publicTask = await broker.get(taskId);
+    expect(publicTask).not.toHaveProperty('secrets');
+    expect(publicTask).not.toHaveProperty('state');
+    expect(JSON.stringify(publicTask)).not.toContain(
+      fakeSecrets.backstageToken,
+    );
+    const list = jest.spyOn(storage, 'list').mockResolvedValueOnce({
+      tasks: [await storage.getTask(taskId)],
+      totalTasks: 1,
+    });
+    const listedTask = (await broker.list()).tasks[0];
+    expect(listedTask).not.toHaveProperty('secrets');
+    expect(listedTask).not.toHaveProperty('state');
+    expect(JSON.stringify(listedTask)).not.toContain(
+      fakeSecrets.backstageToken,
+    );
+    list.mockRestore();
+    await task.complete('completed');
+    expect(JSON.stringify(await broker.get(taskId))).not.toContain(
+      fakeSecrets.backstageToken,
+    );
+  });
+
+  it('over-redacts parameters when historical redaction data is unavailable', async () => {
+    const broker = new StorageTaskBroker(storage, logger);
+    const { taskId } = await broker.dispatch({
+      spec: {
+        steps: [],
+        parameters: { visible: 'legacy-parameter-value' },
+      } as unknown as TaskSpec,
+    });
+    const history = jest
+      .spyOn(storage, 'getTaskRedactions')
+      .mockRejectedValueOnce(new Error('missing history'));
+
+    const task = await broker.get(taskId);
+
+    expect(JSON.stringify(task)).not.toContain('legacy-parameter-value');
+    history.mockRestore();
+    const claimed = await broker.claim();
+    expect(claimed.taskId).toBe(taskId);
+    await claimed.complete('completed');
+  });
+
+  it('includes current system secrets in public task projections', async () => {
+    const secret = 'current-system-secret';
+    const isolatedStorage = await createStore();
+    const broker = new StorageTaskBroker(
+      isolatedStorage,
+      logger,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        subscribe: () => ({
+          secrets: new Set([secret]),
+          unsubscribe() {},
+        }),
+      },
+    );
+    const { taskId } = await broker.dispatch({
+      spec: {
+        steps: [],
+        parameters: { duplicatedSecret: secret },
+      } as unknown as TaskSpec,
+    });
+
+    expect(JSON.stringify(await broker.get(taskId))).not.toContain(secret);
+
+    const task = await broker.claim();
+    await task.complete('completed');
+  });
 
   it('should complete a task', async () => {
     const broker = new StorageTaskBroker(storage, logger);
@@ -232,6 +344,86 @@ describe('StorageTaskBroker', () => {
     ]);
   });
 
+  it('redacts historical events again when they are read', async () => {
+    const secret = 'historical-task-secret';
+    const broker = new StorageTaskBroker(storage, logger);
+    const { taskId } = await broker.dispatch({
+      spec: { steps: [] } as unknown as TaskSpec,
+      secrets: { value: secret },
+    });
+    await storage.emitLogEvent({
+      taskId,
+      body: { message: `unsafe historical event ${secret}` },
+    });
+    const task = await broker.claim();
+    await task.complete('completed');
+
+    const events = await new Promise<SerializedTaskEvent[]>(resolve => {
+      const subscription = broker
+        .event$({ taskId, after: undefined })
+        .subscribe(({ events: nextEvents }) => {
+          if (nextEvents.some(event => event.type === 'completion')) {
+            resolve(nextEvents);
+            subscription.unsubscribe();
+          }
+        });
+    });
+
+    expect(JSON.stringify(events)).not.toContain(secret);
+    expect(events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          body: expect.objectContaining({
+            message: 'unsafe historical event ***',
+          }),
+        }),
+      ]),
+    );
+  });
+
+  it('refreshes redactions learned after an event stream opens', async () => {
+    const secret = 'late-derived-secret';
+    const isolatedStorage = await createStore();
+    const broker = new StorageTaskBroker(isolatedStorage, logger);
+    const { taskId } = await broker.dispatch(emptyTaskSpec);
+    const getTaskRedactions =
+      isolatedStorage.getTaskRedactions.bind(isolatedStorage);
+    let markHistoryLoaded: (() => void) | undefined;
+    const historyLoaded = new Promise<void>(resolve => {
+      markHistoryLoaded = resolve;
+    });
+    const history = jest
+      .spyOn(isolatedStorage, 'getTaskRedactions')
+      .mockImplementation(async options => {
+        const values = await getTaskRedactions(options);
+        markHistoryLoaded?.();
+        return values;
+      });
+
+    const eventPromise = new Promise<SerializedTaskEvent>(resolve => {
+      const subscription = broker.event$({ taskId }).subscribe(({ events }) => {
+        const event = events.find(candidate => candidate.type === 'log');
+        if (event) {
+          subscription.unsubscribe();
+          resolve(event);
+        }
+      });
+    });
+    await historyLoaded;
+    await isolatedStorage.appendTaskRedactions({ taskId, values: [secret] });
+    await isolatedStorage.emitLogEvent({
+      taskId,
+      body: { message: `unsafe live event ${secret}` },
+    });
+
+    const event = await eventPromise;
+    history.mockRestore();
+    const task = await broker.claim();
+    await task.complete('completed');
+
+    expect(event.body.message).toBe('unsafe live event ***');
+  });
+
   it('does not keep normal task event streams recoverable when global recovery is enabled', async () => {
     const isolatedStorage = await createStore();
     const config = new ConfigReader({
@@ -302,6 +494,81 @@ describe('StorageTaskBroker', () => {
     expect(task.done).toBe(true);
   });
 
+  it('redacts task and system secrets from stale-task failures', async () => {
+    const isolatedStorage = await createStore();
+    const taskSecret = 'stale-task-secret';
+    const systemSecret = 'stale-system-secret';
+    const { taskId } = await isolatedStorage.createTask({
+      spec: { steps: [] } as unknown as TaskSpec,
+      secrets: { token: taskSecret },
+    });
+    jest.spyOn(isolatedStorage, 'listStaleTasks').mockResolvedValueOnce({
+      tasks: [{ taskId }],
+    });
+    jest
+      .spyOn(isolatedStorage, 'completeTask')
+      .mockRejectedValueOnce(
+        new Error(`failed with ${taskSecret} and ${systemSecret}`),
+      );
+    const taskLogger = mockServices.logger.mock();
+    const auditEvent = { success: jest.fn(), fail: jest.fn() };
+    const auditor = mockServices.auditor.mock();
+    auditor.createEvent.mockResolvedValue(auditEvent);
+    const broker = new StorageTaskBroker(
+      isolatedStorage,
+      taskLogger,
+      undefined,
+      undefined,
+      undefined,
+      auditor,
+      {
+        subscribe: () => ({
+          secrets: new Set([systemSecret]),
+          unsubscribe() {},
+        }),
+      },
+    );
+
+    await broker.vacuumTasks({ timeoutS: 2 });
+
+    expect(JSON.stringify(taskLogger.warn.mock.calls)).not.toContain(
+      taskSecret,
+    );
+    expect(JSON.stringify(taskLogger.warn.mock.calls)).not.toContain(
+      systemSecret,
+    );
+    expect(auditEvent.fail).toHaveBeenCalledWith({
+      error: expect.objectContaining({
+        message: 'failed with *** and ***',
+      }),
+    });
+  });
+
+  it('redacts system secrets from stale-task discovery failures', async () => {
+    const systemSecret = 'stale-discovery-system-secret';
+    jest
+      .spyOn(storage, 'listStaleTasks')
+      .mockRejectedValueOnce(new Error(`failed with ${systemSecret}`));
+    const broker = new StorageTaskBroker(
+      storage,
+      mockServices.logger.mock(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        subscribe: () => ({
+          secrets: new Set([systemSecret]),
+          unsubscribe() {},
+        }),
+      },
+    );
+
+    await expect(broker.vacuumTasks({ timeoutS: 2 })).rejects.toMatchObject({
+      message: 'failed with ***',
+    });
+  });
+
   it('should list all tasks', async () => {
     const broker = new StorageTaskBroker(storage, logger);
     const { taskId } = await broker.dispatch(emptyTaskSpec);
@@ -313,7 +580,7 @@ describe('StorageTaskBroker', () => {
           id: taskId,
         }),
       ]),
-      totalTasks: 14,
+      totalTasks: 17,
     });
   });
 

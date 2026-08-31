@@ -24,10 +24,13 @@ import { EventsService } from '@backstage/plugin-events-node';
 import { PermissionCriteria } from '@backstage/plugin-permission-common';
 import { TaskFilters } from '@backstage/plugin-scaffolder-node';
 import { TaskState } from './types';
+import { TASK_REDACTION_OVERFLOW } from './TaskRedacter';
+import { resolvePackagePath } from '@backstage/backend-plugin-api';
 
 const createStore = async (
   events?: EventsService,
   recoverTasksEnabled?: boolean,
+  systemSecrets?: Set<string> | false,
 ) => {
   const manager = DatabaseManager.fromConfig(
     new ConfigReader({
@@ -46,6 +49,15 @@ const createStore = async (
     database: manager,
     events,
     recoverTasksEnabled,
+    systemSecrets:
+      events && systemSecrets !== false
+        ? {
+            subscribe: () => ({
+              secrets: systemSecrets ?? new Set(),
+              unsubscribe() {},
+            }),
+          }
+        : undefined,
   });
   return { store, manager };
 };
@@ -66,6 +78,227 @@ describe('DatabaseTaskStore', () => {
     const client = await manager.getClient();
     expect(client.schema.hasTable('tasks')).toBeTruthy();
     expect(client.schema.hasTable('task_events')).toBeTruthy();
+    expect(client.schema.hasTable('task_redactions')).toBeTruthy();
+  });
+
+  it('fails closed when migrating redaction history for existing tasks', async () => {
+    const { manager } = await createStore();
+    const client = await manager.getClient();
+    const migrationsDir = resolvePackagePath(
+      '@backstage/plugin-scaffolder-backend',
+      'migrations',
+    );
+    await client.migrate.down({ directory: migrationsDir });
+    const taskId = '15d7e471-87d1-47b5-b03f-bfe9b7b95b83';
+    await client('tasks').insert({
+      id: taskId,
+      spec: '{}',
+      status: 'failed',
+    });
+
+    await client.migrate.latest({ directory: migrationsDir });
+
+    await expect(
+      client('task_redactions').where({ task_id: taskId }).first('values'),
+    ).resolves.toEqual({ values: JSON.stringify([TASK_REDACTION_OVERFLOW]) });
+  });
+
+  describe('learned redactions', () => {
+    it('seeds task and credential values when the task is created', async () => {
+      const { store } = await createStore(eventsService);
+      const { taskId } = await store.createTask({
+        spec: {
+          apiVersion: 'scaffolder.backstage.io/v1beta3',
+          parameters: { duplicated: 'task-secret' },
+          user: { ref: 'user:default/mock' },
+        } as unknown as TaskSpec,
+        secrets: {
+          task: 'task-secret',
+          __initiatorCredentials: JSON.stringify({
+            version: 'v1',
+            principal: {
+              type: 'user',
+              userEntityRef: 'user:default/mock',
+            },
+            token: 'credential-token',
+          }),
+        },
+      });
+
+      const redactions = await store.getTaskRedactions({ taskId });
+      expect(redactions).toEqual(
+        expect.arrayContaining(['task-secret', 'credential-token']),
+      );
+      expect(redactions).not.toEqual(
+        expect.arrayContaining(['v1', 'user', 'user:default/mock']),
+      );
+      expect((await store.getTask(taskId)).spec).toMatchObject({
+        apiVersion: 'scaffolder.backstage.io/v1beta3',
+        user: { ref: 'user:default/mock' },
+      });
+      expect(
+        JSON.stringify((eventsService.publish as jest.Mock).mock.calls),
+      ).not.toContain('task-secret');
+    });
+
+    it('redacts current system secrets from task event projections', async () => {
+      const { store } = await createStore(
+        eventsService,
+        undefined,
+        new Set(['current-system-secret']),
+      );
+
+      await store.createTask({
+        spec: {
+          apiVersion: 'scaffolder.backstage.io/v1beta3',
+          parameters: { value: 'current-system-secret' },
+        } as unknown as TaskSpec,
+      });
+
+      expect(
+        JSON.stringify((eventsService.publish as jest.Mock).mock.calls),
+      ).not.toContain('current-system-secret');
+    });
+
+    it('suppresses task events when the system secret source is unavailable', async () => {
+      const { store } = await createStore(eventsService, undefined, false);
+
+      await store.createTask({ spec: {} as TaskSpec });
+
+      expect(eventsService.publish).not.toHaveBeenCalled();
+    });
+
+    it('redacts persisted and system values from later task events', async () => {
+      const { store } = await createStore(
+        eventsService,
+        undefined,
+        new Set(['current-system-secret']),
+      );
+      const { taskId } = await store.createTask({
+        spec: {} as TaskSpec,
+        secrets: { token: 'persisted-task-secret' },
+      });
+      await store.claimTask();
+
+      await store.cancelTask({
+        taskId,
+        body: {
+          message: 'persisted-task-secret followed by current-system-secret',
+        },
+      });
+
+      const published = JSON.stringify(
+        (eventsService.publish as jest.Mock).mock.calls,
+      );
+      expect(published).not.toContain('persisted-task-secret');
+      expect(published).not.toContain('current-system-secret');
+    });
+
+    it('appends values idempotently without exposing them through task projections', async () => {
+      const { store } = await createStore(eventsService);
+      const { taskId } = await store.createTask({
+        spec: {} as TaskSpec,
+        createdBy: 'me',
+      });
+
+      expect(await store.getTaskRedactions({ taskId })).toEqual([]);
+      expect(eventsService.publish).toHaveBeenCalledWith({
+        topic: 'scaffolder.task',
+        eventPayload: {
+          id: taskId,
+          spec: {},
+          createdBy: 'me',
+          status: 'open',
+        },
+      });
+
+      await store.appendTaskRedactions({
+        taskId,
+        values: ['derived-secret', 'derived-secret', 'second-secret'],
+      });
+
+      expect(await store.getTaskRedactions({ taskId })).toEqual([
+        'derived-secret',
+        'second-secret',
+      ]);
+      expect(JSON.stringify(await store.getTask(taskId))).not.toContain(
+        'derived-secret',
+      );
+      expect(JSON.stringify(await store.list({}))).not.toContain(
+        'derived-secret',
+      );
+      expect(
+        JSON.stringify((eventsService.publish as jest.Mock).mock.calls),
+      ).not.toContain('derived-secret');
+    });
+
+    it('bounds persisted redaction history and fails closed on overflow', async () => {
+      const { store } = await createStore(eventsService);
+      const secrets = Object.fromEntries(
+        Array.from({ length: 129 }, (_, index) => [
+          `secret-${index}`,
+          `sensitive-value-${index}`,
+        ]),
+      );
+
+      const { taskId } = await store.createTask({
+        spec: {
+          parameters: { visible: 'otherwise-public' },
+        } as unknown as TaskSpec,
+        secrets,
+      });
+
+      expect(await store.getTaskRedactions({ taskId })).toEqual([
+        TASK_REDACTION_OVERFLOW,
+      ]);
+      expect(
+        JSON.stringify((eventsService.publish as jest.Mock).mock.calls),
+      ).not.toContain('otherwise-public');
+    });
+
+    it('retains values through completion, retry, and a new claim', async () => {
+      const { store } = await createStore(undefined, true);
+      const { taskId } = await store.createTask({
+        spec: {} as TaskSpec,
+        secrets: { original: 'task-secret' },
+      });
+      await store.appendTaskRedactions({
+        taskId,
+        values: ['learned-secret'],
+      });
+      await store.claimTask();
+      await store.completeTask({
+        taskId,
+        status: 'failed',
+        eventBody: { message: 'failed' },
+      });
+
+      await store.retryTask({
+        taskId,
+        secrets: { replacement: 'replacement-secret' },
+      });
+      await store.claimTask();
+
+      expect(await store.getTaskRedactions({ taskId })).toEqual([
+        'task-secret',
+        'learned-secret',
+        'replacement-secret',
+      ]);
+    });
+
+    it('fails closed for task rows without a redaction record', async () => {
+      const { store, manager } = await createStore();
+      const { taskId } = await store.createTask({ spec: {} as TaskSpec });
+      const client = await manager.getClient();
+      await client('task_redactions').where({ task_id: taskId }).del();
+
+      await expect(store.getTaskRedactions({ taskId })).rejects.toThrow(
+        'Task redaction history is missing',
+      );
+      await expect(
+        store.appendTaskRedactions({ taskId, values: ['new-secret'] }),
+      ).rejects.toThrow('Task redaction history is missing');
+    });
   });
 
   it('should list all created tasks', async () => {
@@ -534,11 +767,11 @@ describe('DatabaseTaskStore', () => {
       topic: 'scaffolder.task',
       eventPayload: {
         id: taskId,
+        spec: {},
         status: 'processing',
         createdAt: expect.any(String),
         lastHeartbeatAt: null,
         createdBy: 'me',
-        spec: {},
       },
     });
   });

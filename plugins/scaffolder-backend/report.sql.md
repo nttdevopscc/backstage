@@ -21,6 +21,17 @@
 - `task_events_pkey` (`id`) unique primary
 - `task_events_task_id_idx` (`task_id`)
 
+## Table `task_redactions`
+
+| Column    | Type   | Nullable | Max Length | Default |
+| --------- | ------ | -------- | ---------- | ------- |
+| `task_id` | `uuid` | false    | -          | -       |
+| `values`  | `text` | false    | -          | -       |
+
+### Indices
+
+- `task_redactions_pkey` (`task_id`) unique primary
+
 ## Table `tasks`
 
 | Column              | Type                       | Nullable | Max Length | Default             |
